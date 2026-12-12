@@ -1,0 +1,6 @@
+{
+  "name": "Plotter",
+  "identifier": "phumzile.studio.plotter",
+  "version": "0.1.0",
+  "out": "build"
+}
