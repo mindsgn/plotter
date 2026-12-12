@@ -1,6 +1,5 @@
 {
-  "name": "Plotter",
-  "identifier": "phumzile.studio.plotter",
-  "version": "0.1.0",
-  "out": "build"
+  "name": "LY Plotter",
+  "identifier": "com.mindsgn.lyplotter",
+  "version": "0.1.0"
 }

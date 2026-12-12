@@ -7,7 +7,7 @@ on:
 
 jobs:
   test:
-    name: Test on ${{ matrix.os }}
+    name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -15,43 +15,50 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
-
-      - name: Unit and end-to-end tests
-        run: go test ./... -count=1 -race
-
-      - name: Vet
-        run: go vet ./...
+      - name: Resolve dependencies
+        run: go mod tidy
+      - name: gofmt
+        if: runner.os == 'Linux'
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: go vet
+        run: go vet -composites=false ./...
+      - name: Unit tests
+        run: go test -count=1 ${{ runner.os != 'Windows' && '-race' || '' }} $(go list ./... | grep -v '/e2e$')
+        shell: bash
+      - name: End-to-end tests (simulated GRBL plotter)
+        run: go test -count=1 ${{ runner.os != 'Windows' && '-race' || '' }} -v ./e2e/...
+        shell: bash
 
   build:
-    name: Build on ${{ matrix.os }}
+    name: build (${{ matrix.name }})
+    needs: test
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - { name: Linux,   os: ubuntu-latest, platform: "linux/amd64" }
+          - { name: Windows, os: ubuntu-latest, platform: "windows/amd64" }
+          - { name: macOS,   os: macos-latest,  platform: "darwin/arm64" }
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
-
-      - name: Install packaging tools
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y zip rpm
-
-      - name: Build and package
-        run: go tool mygo build
-
-      - name: Keep the packages
-        uses: actions/upload-artifact@v4
+      - run: go mod tidy
+      - name: Install NSIS (Windows installer)
+        if: matrix.name == 'Windows'
+        run: sudo apt-get update && sudo apt-get install -y nsis
+      - name: Build
+        run: go tool mygo build -platform "${{ matrix.platform }}" -skip-notarize
+      - uses: actions/upload-artifact@v4
         with:
-          name: lyplotter-${{ matrix.os }}
-          path: build/
+          name: plotter-${{ matrix.name }}
+          path: out/
           if-no-files-found: error

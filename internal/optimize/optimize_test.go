@@ -2,93 +2,99 @@ package optimize
 
 import (
 	"math"
+	"math/rand"
 	"testing"
 
-	"github.com/mindsgn/lyplotter/internal/geom"
+	"github.com/mindsgn/plotter/internal/geom"
+	"github.com/mindsgn/plotter/internal/page"
 )
 
-func line(x, y, w float64) geom.Path {
-	return geom.Path{Points: []geom.Vec{{X: x, Y: y}, {X: x + w, Y: y}}}
+func line(x0, y0, x1, y1 float64) geom.Polyline {
+	return geom.Polyline{{X: x0, Y: y0}, {X: x1, Y: y1}}
 }
 
-func TestReorderCutsAirTravel(t *testing.T) {
-	// The last stroke is nearest the origin, so it goes first.
-	paths := []geom.Path{line(100, 0, 10), line(50, 0, 10), line(0, 0, 10)}
-	before := AirTravel(paths)
-	out := Reorder(paths, geom.Vec{})
-	after := AirTravel(out)
-	if after > before {
-		t.Errorf("air travel %v after, %v before", after, before)
+func TestSortReducesTravelAndKeepsInk(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	var in []geom.Polyline
+	for i := 0; i < 500; i++ {
+		x, y := rng.Float64()*200, rng.Float64()*280
+		in = append(in, line(x, y, x+rng.Float64()*5, y+rng.Float64()*5))
 	}
-	if out[0].Points[0].X != 0 {
-		t.Errorf("first stroke starts at %v, want the nearest", out[0].Points[0])
+	before := Measure(in, geom.Point{})
+	out := Optimize(in, Options{Reorder: true, AllowReverse: true})
+	after := Measure(out, geom.Point{})
+	if after.TravelLen >= before.TravelLen*0.5 {
+		t.Fatalf("travel %.0f -> %.0f, expected a big drop", before.TravelLen, after.TravelLen)
 	}
-}
-
-func TestReorderTurnsStrokesRound(t *testing.T) {
-	// The pen ends at 10. The next stroke runs from 19 back to 11, so its
-	// end is nearer than its start and it is turned round.
-	paths := []geom.Path{line(0, 0, 10), line(19, 0, -8)}
-	out := Reorder(paths, geom.Vec{})
-	if got := out[1].Points[0].X; got != 11 {
-		t.Errorf("second stroke starts at %v, want it turned round to 11", got)
+	if math.Abs(after.DrawLen-before.DrawLen) > 1e-6 {
+		t.Fatalf("ink changed: %.3f -> %.3f", before.DrawLen, after.DrawLen)
 	}
-	if got := out[1].Points[1].X; got != 19 {
-		t.Errorf("second stroke ends at %v, want 19", got)
+	if len(out) != len(in) {
+		t.Fatalf("no joining requested, strokes %d -> %d", len(in), len(out))
 	}
 }
 
-func TestJoinMergesNearbyEnds(t *testing.T) {
-	paths := []geom.Path{line(0, 0, 10), line(10.1, 0, 10), line(100, 0, 10)}
-	out := Join(paths, 0.3)
+func TestJoinMergesTouchingStrokes(t *testing.T) {
+	in := []geom.Polyline{line(0, 0, 10, 0), line(10.05, 0, 20, 0), line(20, 0, 30, 0), line(100, 100, 110, 100)}
+	out := Optimize(in, Options{Reorder: true, AllowReverse: true, JoinTol: 0.1})
 	if len(out) != 2 {
-		t.Fatalf("paths %d, want 2", len(out))
-	}
-	if len(out[0].Points) != 3 {
-		t.Errorf("joined stroke has %d points, want 3", len(out[0].Points))
+		t.Fatalf("want 2 strokes, got %d: %v", len(out), out)
 	}
 }
 
-func TestJoinLeavesFarEnds(t *testing.T) {
-	if out := Join([]geom.Path{line(0, 0, 10), line(50, 0, 10)}, 0.3); len(out) != 2 {
-		t.Errorf("paths %d, want 2", len(out))
+func TestReverseHelps(t *testing.T) {
+	in := []geom.Polyline{line(0, 0, 10, 0), line(20, 0, 10.5, 0)}
+	out := Optimize(in, Options{Reorder: true, AllowReverse: true})
+	if got := Measure(out, geom.Point{}).TravelLen; got > 0.6 {
+		t.Fatalf("travel %.2f, the second stroke should be reversed", got)
+	}
+	noRev := Optimize(in, Options{Reorder: true})
+	if Measure(noRev, geom.Point{}).TravelLen < 9 {
+		t.Fatal("without reverse the travel must stay long")
 	}
 }
 
-func TestSimplifyDropsPointsOnLine(t *testing.T) {
-	pts := []geom.Vec{{X: 0, Y: 0}, {X: 5, Y: 0}, {X: 10, Y: 0}, {X: 10, Y: 5}}
-	out := Simplify(pts, 0.01)
-	if len(out) != 3 {
-		t.Errorf("points %v, want the middle one dropped", out)
-	}
-	if len(out) > 0 && (out[1].X != 10 || out[1].Y != 0) {
-		t.Errorf("kept points %v", out)
+func TestDropShortAndSimplify(t *testing.T) {
+	in := []geom.Polyline{line(0, 0, 0.1, 0), {{X: 0, Y: 0}, {X: 5, Y: 0.001}, {X: 10, Y: 0}}}
+	out := Optimize(in, Options{MinLength: 0.5, Simplify: 0.01})
+	if len(out) != 1 || len(out[0]) != 2 {
+		t.Fatalf("got %v", out)
 	}
 }
 
-func TestSimplifyKeepsCorners(t *testing.T) {
-	pts := []geom.Vec{{X: 0, Y: 0}, {X: 10, Y: 0}, {X: 10, Y: 10}}
-	if out := Simplify(pts, 0.01); len(out) != 3 {
-		t.Errorf("points %v, want the corner kept", out)
+func TestInputNotModified(t *testing.T) {
+	in := []geom.Polyline{line(5, 5, 6, 6), line(0, 0, 1, 1)}
+	Optimize(in, Default())
+	if in[0][0] != (geom.Point{X: 5, Y: 5}) {
+		t.Fatal("input mutated")
 	}
 }
 
-func TestApplyLayers(t *testing.T) {
-	d := geom.Drawing{Layers: []geom.Layer{
-		{Name: "a", Paths: []geom.Path{line(90, 0, 5), line(0, 0, 5)}},
-		{Name: "b", Paths: []geom.Path{line(0, 50, 5)}},
-	}}
-	out := Apply(d, Default())
-	if len(out.Layers) != 2 || out.Layers[0].Name != "a" || out.Layers[1].Name != "b" {
-		t.Fatalf("layers %v", out.Layers)
+func TestFitCentresOnA4(t *testing.T) {
+	l := []geom.Layer{{Visible: true, Paths: []geom.Polyline{line(0, 0, 100, 50)}}}
+	out := Fit(l, page.Default(), 10, true, true)
+	r, _ := geom.LayersBounds(out)
+	if math.Abs(r.W()-190) > 1e-6 {
+		t.Fatalf("should fill the 190mm printable width, got %.2f", r.W())
 	}
-	if out.Layers[0].Paths[0].Points[0].X != 0 {
-		t.Errorf("layer a not reordered")
+	if math.Abs((r.Min.X+r.Max.X)/2-105) > 1e-6 || math.Abs((r.Min.Y+r.Max.Y)/2-148.5) > 1e-6 {
+		t.Fatalf("not centred: %v", r)
 	}
-	if d.Layers[0].Paths[0].Points[0].X != 90 {
-		t.Errorf("Apply changed the drawing it was given")
+	small := Fit(l, page.Default(), 10, false, false)
+	if r, _ := geom.LayersBounds(small); math.Abs(r.W()-100) > 1e-6 || r.Min.X != 10 {
+		t.Fatalf("scaleUp=false must keep size, got %v", r)
 	}
-	if math.IsNaN(AirTravel(out.Paths())) {
-		t.Error("NaN air travel")
+}
+
+func BenchmarkSort20k(b *testing.B) {
+	rng := rand.New(rand.NewSource(1))
+	var in []geom.Polyline
+	for i := 0; i < 20000; i++ {
+		x, y := rng.Float64()*200, rng.Float64()*280
+		in = append(in, line(x, y, x+2, y+2))
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		Optimize(in, Options{Reorder: true, AllowReverse: true})
 	}
 }

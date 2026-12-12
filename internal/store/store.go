@@ -1,110 +1,72 @@
-// Package store keeps the app's settings, its drawings and the progress of the
-// job being plotted in one SQLite file, so a plot can pick up where it stopped
-// after a restart or a crash.
+// Package store persists settings, drawings, plot jobs (with progress, so an
+// interrupted plot can be resumed) and macros in SQLite. It uses MyGo's SQLite
+// plugin, which needs no cgo.
 package store
 
 import (
-	"database/sql"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"time"
 
-	_ "modernc.org/sqlite" // the pure Go SQLite driver, no cgo needed
+	"github.com/egoist/mygo/plugins/sqlite"
 )
 
-// Settings are the machine and pen settings the app remembers.
-type Settings struct {
-	Port        string
-	Baud        int
-	Page        string
-	Margin      float64
-	TravelFeed  float64
-	DrawFeed    float64
-	PenDown     string
-	PenUp       string
-	PenDwell    float64
-	LiftDwell   float64
-	Optimize    bool
-	Reorder     bool
-	Join        bool
-	Simplify    bool
-	SimSpeed    float64
-	LastDrawing int64
-}
+// ErrNotFound is returned when a row does not exist.
+var ErrNotFound = errors.New("not found")
 
-// DefaultSettings returns the settings a new install starts with: A4 paper, a
-// 5 mm margin, and the LY Drawbot's servo commands.
-func DefaultSettings() Settings {
-	return Settings{
-		Port:       "",
-		Baud:       115200,
-		Page:       "A4",
-		Margin:     5,
-		TravelFeed: 3000,
-		DrawFeed:   750,
-		PenDown:    "M3 S1000",
-		PenUp:      "M5",
-		PenDwell:   0.2,
-		LiftDwell:  0.1,
-		Optimize:   true,
-		Reorder:    true,
-		Join:       true,
-		Simplify:   true,
-		SimSpeed:   1,
-	}
-}
-
-// Drawing is one imported artwork and the G-code made from it.
-type Drawing struct {
-	ID        int64
-	Name      string
-	Source    string // the SVG text, or the file path when too long
-	GCode     []string
-	Strokes   int
-	DrawMM    float64
-	CreatedAt time.Time
-
-	// Progress is where the plot stopped: the index of the last line the
-	// controller took, and the pen position there.
-	LastLine int
-	LastX    float64
-	LastY    float64
-	Status   string
-}
-
-// Job states.
-const (
-	StatusReady    = "ready"
-	StatusRunning  = "running"
-	StatusPaused   = "paused"
-	StatusDone     = "done"
-	StatusFailed   = "failed"
-	StatusStopped  = "stopped"
-	StatusImported = "converted"
-)
-
-// Store is the SQLite database.
+// Store is a SQLite database. It is safe for use from many goroutines.
 type Store struct {
-	db   *sql.DB
-	path string
+	db  *sqlite.DB
+	ctx context.Context
 }
 
-// Open opens the database at path, creating the file and its tables when they
-// are not there yet.
+var migrations = []string{
+	`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+	`CREATE TABLE drawings (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL,
+		source TEXT NOT NULL,
+		data BLOB NOT NULL,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL)`,
+	`CREATE TABLE jobs (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		drawing_id INTEGER REFERENCES drawings(id) ON DELETE SET NULL,
+		name TEXT NOT NULL,
+		gcode TEXT NOT NULL,
+		total_lines INTEGER NOT NULL,
+		acked_lines INTEGER NOT NULL DEFAULT 0,
+		status TEXT NOT NULL,
+		error TEXT NOT NULL DEFAULT '',
+		started_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL)`,
+	`CREATE INDEX jobs_updated ON jobs(updated_at DESC)`,
+	`CREATE TABLE macros (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL UNIQUE,
+		body TEXT NOT NULL,
+		sort INTEGER NOT NULL DEFAULT 0)`,
+}
+
+// DefaultMacros are created on first run (LY Drawbot pen commands).
+var DefaultMacros = []Macro{
+	{Name: "Pen up", Body: "M5", Sort: 1},
+	{Name: "Pen down", Body: "M3 S1000", Sort: 2},
+	{Name: "Pen test", Body: "M3 S1000\nG4 P0.5\nM5", Sort: 3},
+	{Name: "Unlock", Body: "$X", Sort: 4},
+	{Name: "Go to origin", Body: "M5\nG90\nG1 X0 Y0 F3000", Sort: 5},
+}
+
+// Open opens (creating if needed) the database at path, or ":memory:".
 func Open(path string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, err
-	}
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, path, sqlite.OpenOptions{})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open database: %w", err)
 	}
-	// One writer: SQLite locks the whole file for a write anyway, and the app
-	// writes from one goroutine at a time.
-	db.SetMaxOpenConns(1)
-	s := &Store{db: db, path: path}
+	s := &Store{db: db, ctx: ctx}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err
@@ -112,262 +74,339 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
-// Path returns the file the store writes to.
-func (s *Store) Path() string { return s.path }
-
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-// migrate makes the tables the app needs, if they are not there. A database
-// from an older build may hold a settings table with other columns, so it is
-// moved aside and the current table is made.
 func (s *Store) migrate() error {
-	if err := s.upgradeSettings(); err != nil {
-		return fmt.Errorf("store: %w", err)
+	if _, err := s.db.Execute(s.ctx, `CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL)`); err != nil {
+		return err
 	}
-	const schema = `
-CREATE TABLE IF NOT EXISTS settings (
-  key   TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS drawings (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  name       TEXT NOT NULL,
-  source     TEXT NOT NULL DEFAULT '',
-  gcode      TEXT NOT NULL DEFAULT '',
-  strokes    INTEGER NOT NULL DEFAULT 0,
-  draw_mm    REAL NOT NULL DEFAULT 0,
-  created_at TIMESTAMP NOT NULL
-);
-CREATE TABLE IF NOT EXISTS progress (
-  drawing_id INTEGER PRIMARY KEY REFERENCES drawings(id) ON DELETE CASCADE,
-  last_line  INTEGER NOT NULL DEFAULT 0,
-  last_x     REAL NOT NULL DEFAULT 0,
-  last_y     REAL NOT NULL DEFAULT 0,
-  status     TEXT NOT NULL DEFAULT 'ready',
-  updated_at TIMESTAMP NOT NULL
-);
-CREATE TABLE IF NOT EXISTS console (
-  id   INTEGER PRIMARY KEY AUTOINCREMENT,
-  at   TIMESTAMP NOT NULL,
-  dir  TEXT NOT NULL,
-  line TEXT NOT NULL
-);`
-	if _, err := s.db.Exec(schema); err != nil {
-		return fmt.Errorf("store: %w", err)
+	rows, err := s.db.Query(s.ctx, `SELECT v FROM schema_version`)
+	if err != nil {
+		return err
+	}
+	cur := 0
+	if len(rows.Values) > 0 {
+		cur = int(rows.Values[0][0].(int64))
+	} else if _, err := s.db.Execute(s.ctx, `INSERT INTO schema_version(v) VALUES (0)`); err != nil {
+		return err
+	}
+	if cur > len(migrations) {
+		return fmt.Errorf("database schema %d is newer than this app (%d)", cur, len(migrations))
+	}
+	for i := cur; i < len(migrations); i++ {
+		_, err := s.db.Transaction(s.ctx, []sqlite.Statement{
+			{SQL: migrations[i]},
+			{SQL: `UPDATE schema_version SET v = ?`, Args: []any{i + 1}},
+		})
+		if err != nil {
+			return fmt.Errorf("migration %d: %w", i+1, err)
+		}
+	}
+	if cur == 0 {
+		for _, m := range DefaultMacros {
+			m := m
+			if err := s.SaveMacro(&m); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
-// upgradeSettings moves an old settings table out of the way when it does not
-// have the key and value columns this build writes. The old table is kept as
-// settings_legacy, so its data is not lost.
-func (s *Store) upgradeSettings() error {
-	var tables int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master
-  WHERE type = 'table' AND name = 'settings'`).Scan(&tables); err != nil {
-		return err
-	}
-	if tables == 0 {
-		return nil
-	}
-	var cols int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('settings')
-  WHERE name IN ('key', 'value')`).Scan(&cols); err != nil {
-		return err
-	}
-	if cols == 2 {
-		return nil
-	}
-	if _, err := s.db.Exec(`DROP TABLE IF EXISTS settings_legacy`); err != nil {
-		return err
-	}
-	_, err := s.db.Exec(`ALTER TABLE settings RENAME TO settings_legacy`)
+func now() int64 { return time.Now().Unix() }
+
+// ---------------------------------------------------------------- settings
+
+// SetSetting stores a string setting.
+func (s *Store) SetSetting(key, value string) error {
+	_, err := s.db.Execute(s.ctx, `INSERT INTO settings(key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
 	return err
 }
 
-// Drawings returns every drawing, newest first.
-func (s *Store) Drawings() ([]Drawing, error) {
-	rows, err := s.db.Query(`SELECT d.id, d.name, d.strokes, d.draw_mm, d.created_at,
-  COALESCE(p.last_line, 0), COALESCE(p.last_x, 0), COALESCE(p.last_y, 0), COALESCE(p.status, 'ready')
-  FROM drawings d LEFT JOIN progress p ON p.drawing_id = d.id ORDER BY d.id DESC`)
+// GetSetting returns a setting or def when unset.
+func (s *Store) GetSetting(key, def string) (string, error) {
+	r, err := s.db.Query(s.ctx, `SELECT value FROM settings WHERE key = ?`, key)
 	if err != nil {
-		return nil, err
+		return def, err
 	}
-	defer rows.Close()
-	var out []Drawing
-	for rows.Next() {
-		var d Drawing
-		if err := rows.Scan(&d.ID, &d.Name, &d.Strokes, &d.DrawMM, &d.CreatedAt,
-			&d.LastLine, &d.LastX, &d.LastY, &d.Status); err != nil {
-			return nil, err
-		}
-		out = append(out, d)
+	if len(r.Values) == 0 {
+		return def, nil
 	}
-	return out, rows.Err()
+	return r.Values[0][0].(string), nil
 }
 
-// SaveDrawing writes a new drawing and returns it with its ID set.
-func (s *Store) SaveDrawing(d Drawing) (Drawing, error) {
-	if d.Name == "" {
-		d.Name = "Untitled"
-	}
-	if d.CreatedAt.IsZero() {
-		d.CreatedAt = time.Now()
-	}
-	res, err := s.db.Exec(`INSERT INTO drawings (name, source, gcode, strokes, draw_mm, created_at)
-  VALUES (?, ?, ?, ?, ?, ?)`, d.Name, d.Source, joinLines(d.GCode), d.Strokes, d.DrawMM, d.CreatedAt)
-	if err != nil {
-		return Drawing{}, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return Drawing{}, err
-	}
-	d.ID = id
-	if _, err := s.db.Exec(`INSERT INTO progress (drawing_id, status, updated_at) VALUES (?, ?, ?)`,
-		id, StatusImported, time.Now()); err != nil {
-		return Drawing{}, err
-	}
-	return d, nil
-}
-
-// LoadDrawing returns a drawing with its G-code.
-func (s *Store) LoadDrawing(id int64) (Drawing, error) {
-	var (
-		d     Drawing
-		gcode string
-	)
-	err := s.db.QueryRow(`SELECT id, name, source, gcode, strokes, draw_mm, created_at
-  FROM drawings WHERE id = ?`, id).
-		Scan(&d.ID, &d.Name, &d.Source, &gcode, &d.Strokes, &d.DrawMM, &d.CreatedAt)
-	if err != nil {
-		return Drawing{}, err
-	}
-	d.GCode = splitLines(gcode)
-	var updated time.Time
-	row := s.db.QueryRow(`SELECT last_line, last_x, last_y, status, updated_at FROM progress WHERE drawing_id = ?`, id)
-	if err := row.Scan(&d.LastLine, &d.LastX, &d.LastY, &d.Status, &updated); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return Drawing{}, err
-	}
-	return d, nil
-}
-
-// DeleteDrawing removes a drawing and its progress.
-func (s *Store) DeleteDrawing(id int64) error {
-	_, err := s.db.Exec(`DELETE FROM drawings WHERE id = ?`, id)
-	return err
-}
-
-// SetProgress records where a plot stopped.
-func (s *Store) SetProgress(id int64, line int, x, y float64, status string) error {
-	_, err := s.db.Exec(`INSERT INTO progress (drawing_id, last_line, last_x, last_y, status, updated_at)
-  VALUES (?, ?, ?, ?, ?, ?)
-  ON CONFLICT(drawing_id) DO UPDATE SET last_line=excluded.last_line, last_x=excluded.last_x,
-    last_y=excluded.last_y, status=excluded.status, updated_at=excluded.updated_at`,
-		id, line, x, y, status, time.Now())
-	return err
-}
-
-// UnfinishedDrawing returns the newest drawing that stopped part way, so the
-// app can offer to resume it.
-func (s *Store) UnfinishedDrawing() (Drawing, bool) {
-	var id int64
-	err := s.db.QueryRow(`SELECT drawing_id FROM progress
-  WHERE status IN (?, ?) ORDER BY updated_at DESC LIMIT 1`, StatusRunning, StatusPaused).Scan(&id)
-	if err != nil {
-		return Drawing{}, false
-	}
-	d, err := s.LoadDrawing(id)
-	if err != nil {
-		return Drawing{}, false
-	}
-	return d, true
-}
-
-// Settings returns the saved settings with the defaults filled in for the
-// keys that are missing.
-func (s *Store) Settings() (Settings, error) {
-	out := DefaultSettings()
-	rows, err := s.db.Query("SELECT key, value FROM settings")
-	if err != nil {
-		return out, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var k, v string
-		if err := rows.Scan(&k, &v); err != nil {
-			return out, err
-		}
-		out.apply(k, v)
-	}
-	return out, rows.Err()
-}
-
-// SaveSettings writes every setting.
-func (s *Store) SaveSettings(v Settings) error {
-	m := v.fields()
-	tx, err := s.db.Begin()
+// SetJSON stores any JSON-encodable value.
+func (s *Store) SetJSON(key string, v any) error {
+	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	for k, val := range m {
-		if _, err := tx.Exec(`INSERT INTO settings (key, value) VALUES (?, ?)
-      ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, val); err != nil {
+	return s.SetSetting(key, string(b))
+}
+
+// GetJSON loads a value stored with SetJSON; ok is false when the key is unset.
+func (s *Store) GetJSON(key string, v any) (ok bool, err error) {
+	str, err := s.GetSetting(key, "")
+	if err != nil || str == "" {
+		return false, err
+	}
+	return true, json.Unmarshal([]byte(str), v)
+}
+
+// ---------------------------------------------------------------- drawings
+
+// Drawing is a saved piece of artwork. Data is opaque to the store.
+type Drawing struct {
+	ID        int64
+	Name      string
+	Source    string // "svg", "image", "generative"
+	Data      []byte
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// SaveDrawing inserts the drawing (ID == 0) or updates it.
+func (s *Store) SaveDrawing(d *Drawing) error {
+	t := now()
+	if d.ID == 0 {
+		r, err := s.db.Execute(s.ctx, `INSERT INTO drawings(name, source, data, created_at, updated_at) VALUES (?,?,?,?,?)`,
+			d.Name, d.Source, d.Data, t, t)
+		if err != nil {
 			return err
 		}
+		d.ID, d.CreatedAt, d.UpdatedAt = r.LastInsertID, time.Unix(t, 0), time.Unix(t, 0)
+		return nil
 	}
-	return tx.Commit()
+	r, err := s.db.Execute(s.ctx, `UPDATE drawings SET name=?, source=?, data=?, updated_at=? WHERE id=?`,
+		d.Name, d.Source, d.Data, t, d.ID)
+	if err != nil {
+		return err
+	}
+	if r.Changes == 0 {
+		return ErrNotFound
+	}
+	d.UpdatedAt = time.Unix(t, 0)
+	return nil
 }
 
-// LogConsole keeps a line of the serial console.
-func (s *Store) LogConsole(dir, line string) {
-	_, _ = s.db.Exec(`INSERT INTO console (at, dir, line) VALUES (?, ?, ?)`, time.Now(), dir, line)
-	// Keep the log small: only the last thousand lines are of use.
-	_, _ = s.db.Exec(`DELETE FROM console WHERE id <= (SELECT MAX(id) - 1000 FROM console)`)
-}
-
-// Console returns the newest console lines, oldest first.
-func (s *Store) Console(limit int) ([]string, error) {
-	rows, err := s.db.Query(`SELECT dir || ' ' || line FROM console ORDER BY id DESC LIMIT ?`, limit)
+// ListDrawings returns drawings newest first, without their data.
+func (s *Store) ListDrawings() ([]Drawing, error) {
+	r, err := s.db.Query(s.ctx, `SELECT id, name, source, created_at, updated_at FROM drawings ORDER BY updated_at DESC, id DESC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var line string
-		if err := rows.Scan(&line); err != nil {
-			return nil, err
-		}
-		out = append([]string{line}, out...)
+	out := make([]Drawing, 0, len(r.Values))
+	for _, v := range r.Values {
+		out = append(out, Drawing{ID: v[0].(int64), Name: v[1].(string), Source: v[2].(string),
+			CreatedAt: time.Unix(v[3].(int64), 0), UpdatedAt: time.Unix(v[4].(int64), 0)})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
-func joinLines(lines []string) string {
-	var out []byte
-	for _, l := range lines {
-		out = append(out, l...)
-		out = append(out, '\n')
+// GetDrawing loads one drawing with its data.
+func (s *Store) GetDrawing(id int64) (Drawing, error) {
+	r, err := s.db.Query(s.ctx, `SELECT id, name, source, data, created_at, updated_at FROM drawings WHERE id = ?`, id)
+	if err != nil {
+		return Drawing{}, err
 	}
-	return string(out)
+	if len(r.Values) == 0 {
+		return Drawing{}, ErrNotFound
+	}
+	v := r.Values[0]
+	return Drawing{ID: v[0].(int64), Name: v[1].(string), Source: v[2].(string), Data: v[3].([]byte),
+		CreatedAt: time.Unix(v[4].(int64), 0), UpdatedAt: time.Unix(v[5].(int64), 0)}, nil
 }
 
-func splitLines(s string) []string {
-	var out []string
-	start := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\n' {
-			if i > start {
-				out = append(out, s[start:i])
-			}
-			start = i + 1
+// DeleteDrawing removes a drawing; jobs made from it are kept.
+func (s *Store) DeleteDrawing(id int64) error {
+	r, err := s.db.Execute(s.ctx, `DELETE FROM drawings WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if r.Changes == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// -------------------------------------------------------------------- jobs
+
+// Job statuses.
+const (
+	JobRunning = "running"
+	JobPaused  = "paused"
+	JobStopped = "stopped"
+	JobFailed  = "failed"
+	JobDone    = "done"
+)
+
+// Job is one plot with its G-code and progress.
+type Job struct {
+	ID        int64
+	DrawingID int64 // 0 when unknown
+	Name      string
+	GCode     string
+	Total     int
+	Acked     int
+	Status    string
+	Error     string
+	StartedAt time.Time
+	UpdatedAt time.Time
+}
+
+// Resumable reports whether the job stopped before it finished.
+func (j Job) Resumable() bool { return j.Status != JobDone && j.Acked < j.Total }
+
+// CreateJob inserts a running job.
+func (s *Store) CreateJob(j *Job) error {
+	t := now()
+	var drawing any
+	if j.DrawingID != 0 {
+		drawing = j.DrawingID
+	}
+	if j.Status == "" {
+		j.Status = JobRunning
+	}
+	r, err := s.db.Execute(s.ctx, `INSERT INTO jobs(drawing_id, name, gcode, total_lines, acked_lines, status, error, started_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?)`, drawing, j.Name, j.GCode, j.Total, j.Acked, j.Status, j.Error, t, t)
+	if err != nil {
+		return err
+	}
+	j.ID, j.StartedAt, j.UpdatedAt = r.LastInsertID, time.Unix(t, 0), time.Unix(t, 0)
+	return nil
+}
+
+// UpdateJob records progress and status.
+func (s *Store) UpdateJob(id int64, acked int, status, errText string) error {
+	r, err := s.db.Execute(s.ctx, `UPDATE jobs SET acked_lines=?, status=?, error=?, updated_at=? WHERE id=?`,
+		acked, status, errText, now(), id)
+	if err != nil {
+		return err
+	}
+	if r.Changes == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+const jobCols = `id, COALESCE(drawing_id, 0), name, gcode, total_lines, acked_lines, status, error, started_at, updated_at`
+
+func scanJob(v []any) Job {
+	return Job{ID: v[0].(int64), DrawingID: v[1].(int64), Name: v[2].(string), GCode: v[3].(string),
+		Total: int(v[4].(int64)), Acked: int(v[5].(int64)), Status: v[6].(string), Error: v[7].(string),
+		StartedAt: time.Unix(v[8].(int64), 0), UpdatedAt: time.Unix(v[9].(int64), 0)}
+}
+
+// GetJob loads a job.
+func (s *Store) GetJob(id int64) (Job, error) {
+	r, err := s.db.Query(s.ctx, `SELECT `+jobCols+` FROM jobs WHERE id = ?`, id)
+	if err != nil {
+		return Job{}, err
+	}
+	if len(r.Values) == 0 {
+		return Job{}, ErrNotFound
+	}
+	return scanJob(r.Values[0]), nil
+}
+
+// ListJobs returns the most recent jobs, newest first (G-code omitted to stay small).
+func (s *Store) ListJobs(limit int) ([]Job, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	r, err := s.db.Query(s.ctx, `SELECT id, COALESCE(drawing_id, 0), name, '', total_lines, acked_lines, status, error, started_at, updated_at
+		FROM jobs ORDER BY updated_at DESC, id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Job, 0, len(r.Values))
+	for _, v := range r.Values {
+		out = append(out, scanJob(v))
+	}
+	return out, nil
+}
+
+// LatestResumable returns the newest job that did not finish, or ErrNotFound.
+func (s *Store) LatestResumable() (Job, error) {
+	r, err := s.db.Query(s.ctx, `SELECT `+jobCols+` FROM jobs WHERE status != 'done' AND acked_lines < total_lines
+		ORDER BY updated_at DESC, id DESC LIMIT 1`)
+	if err != nil {
+		return Job{}, err
+	}
+	if len(r.Values) == 0 {
+		return Job{}, ErrNotFound
+	}
+	return scanJob(r.Values[0]), nil
+}
+
+// DeleteJob removes a job.
+func (s *Store) DeleteJob(id int64) error {
+	r, err := s.db.Execute(s.ctx, `DELETE FROM jobs WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if r.Changes == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------ macros
+
+// Macro is a named block of G-code lines run from the Machine panel.
+type Macro struct {
+	ID   int64
+	Name string
+	Body string
+	Sort int
+}
+
+// ListMacros returns macros in display order.
+func (s *Store) ListMacros() ([]Macro, error) {
+	r, err := s.db.Query(s.ctx, `SELECT id, name, body, sort FROM macros ORDER BY sort, id`)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Macro, 0, len(r.Values))
+	for _, v := range r.Values {
+		out = append(out, Macro{ID: v[0].(int64), Name: v[1].(string), Body: v[2].(string), Sort: int(v[3].(int64))})
+	}
+	return out, nil
+}
+
+// SaveMacro inserts (ID == 0) or updates a macro. Names are unique.
+func (s *Store) SaveMacro(m *Macro) error {
+	if m.Name == "" {
+		return errors.New("macro needs a name")
+	}
+	if m.ID == 0 {
+		r, err := s.db.Execute(s.ctx, `INSERT INTO macros(name, body, sort) VALUES (?,?,?)`, m.Name, m.Body, m.Sort)
+		if err != nil {
+			return err
 		}
+		m.ID = r.LastInsertID
+		return nil
 	}
-	if start < len(s) {
-		out = append(out, s[start:])
+	r, err := s.db.Execute(s.ctx, `UPDATE macros SET name=?, body=?, sort=? WHERE id=?`, m.Name, m.Body, m.Sort, m.ID)
+	if err != nil {
+		return err
 	}
-	return out
+	if r.Changes == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteMacro removes a macro.
+func (s *Store) DeleteMacro(id int64) error {
+	r, err := s.db.Execute(s.ctx, `DELETE FROM macros WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if r.Changes == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
