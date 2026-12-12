@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install packaging tools
+        run: sudo apt-get update && sudo apt-get install -y zip rpm
+
+      - name: Test
+        run: go test ./... -count=1
+
+      - name: Build macOS, Windows and Linux
+        run: go tool mygo build -platform darwin/universal,windows/amd64,linux/amd64
+
+      - name: List the packages
+        run: find build -maxdepth 3 -type f | sort
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build/darwin-*/*.dmg
+            build/darwin-*/*.zip
+            build/windows-*/*.exe
+            build/windows-*/*.zip
+            build/linux-*/*.deb
+            build/linux-*/*.rpm
+            build/linux-*/*.tar.gz
+          fail_on_unmatched_files: false
+          generate_release_notes: true
