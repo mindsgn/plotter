@@ -1,186 +1,80 @@
 # LY Plotter
 
-Draw SVG artwork on an **LY Drawbot** pen plotter: a cross-platform desktop app
-written in Go, with a native window that MyGo draws itself, SQLite for its data,
-and GRBL over a serial port for the machine.
+A pen-plotter controller and simulator for GRBL machines such as the **LY Drawbot** (Arduino Uno + CNC shield V3, servo pen on the spindle output). Written in Go with [MyGo](https://mygo.run) native UI and SQLite. It is a rebuild of [mindsgn/plotter](https://github.com/mindsgn/plotter) with the features people actually use in [Universal G-Code Sender](https://github.com/winder/universal-g-code-sender), minus the CNC-only parts.
 
-![the Draw page: the A4 sheet, the artwork and the plot controls](docs/screenshot.png)
+No hardware? Pick **Demo plotter (simulated)** in the port list and everything works against a software GRBL.
 
-- Fit artwork to **A4** paper (A3, A5 and US Letter too), with a margin.
-- See the **page** and the pen on it, and a **simulator** that draws the job.
-- **Pause**, **continue** and **stop** a plot; resume from the line it stopped on.
-- See **CONNECTED / DISCONNECTED** live, and the GRBL state (Idle, Run, Hold…).
-- Sort, join and simplify the strokes to spend less time in the air.
-- Keep drawings, G-code and progress in **SQLite**.
-- Build for **Windows, macOS and Linux** from any machine.
+## Quick start
 
-## Hardware
-
-The LY Drawbot is an A4 CoreXY plotter kit:
-
-- Arduino Uno with a CNC V3 shield, running **GRBL**.
-- USB through a **CH340** chip; install the CH340 driver if the port does not
-  show up. Usual baud rate: **115200**.
-- Two steppers and a **servo pen** on the spindle output:
-  - pen down `M3 S1000`
-  - pen up `M5`
-  - a short dwell lets the pen settle.
-- No reliable homing switches. "Home" is where you jog the pen, then press
-  **Set zero**: that point becomes `X0 Y0`, the bottom-left corner of the paper.
-
-macOS: the port looks like `/dev/tty.usbserial-*` or `/dev/cu.wchusbserial*`.
-Linux: `/dev/ttyUSB*`; add your user to the `dialout` group. Windows: `COM3`
-and the like.
-
-## Install and run
-
-Needs **Go 1.27 or later**. Nothing else: the app has no cgo and no frontend
-build.
-
-```sh
-git clone https://github.com/mindsgn/lyplotter
-cd lyplotter
-./scripts/dev.sh
+```bash
+git clone https://github.com/mindsgn/plotter && cd plotter
+./scripts/dev.sh          # run with live reload   (Windows: .\scripts\dev.ps1)
+./scripts/build.sh        # build a release        (Windows: .\scripts\build.ps1)
+./scripts/check.sh        # format, vet, unit + e2e tests
 ```
 
-`scripts/dev.sh` adds the mygo command line tool to the module the first time,
-then starts the app and rebuilds it when you change a Go file.
-
-Try it with no plotter attached:
-
-```sh
-./scripts/dev.sh --virtual
-```
-
-The app then talks to a virtual plotter that answers like GRBL. Type any port
-name (for example `/dev/virtual`), press **Connect**, import an SVG, press
-**Generate G-code**, then **Plot**.
-
-## Build a release
-
-```sh
-./scripts/build.sh           # this machine, into build/<os>-<arch>/
-./scripts/build.sh --all     # macOS, Windows and Linux in one run
-./scripts/build.sh --test    # run the tests, then build
-```
-
-What comes out, per platform:
-
-| Platform | Files in `build/<os>-<arch>/` |
-| --- | --- |
-| macOS | `LY Plotter.app`, `ly-plotter-0.1.0-*.dmg` |
-| Windows | `LY Plotter.exe`, `ly-plotter-setup-0.1.0-*.exe` |
-| Linux | `ly-plotter` with its desktop entry, a `.deb`, a `.rpm` and a `.tar.gz` with `install.sh` |
-
-Release builds are unsigned. To sign and notarise them, see the mygo
-distribution guide.
+Requirements: **Go 1.27.3+** and network access the first time (`go mod tidy` resolves dependencies; commit the resulting `go.sum`). No C compiler is needed. On Linux you may need to be in the `dialout` (or `uucp`) group to open `/dev/ttyUSB*`; on Windows/macOS install the CH340 USB driver if the port does not appear.
 
 ## Using it
 
-1. Tape A4 paper to the bed. Place the machine so the pen reaches every corner.
-2. Start the app, choose the port, press **Connect**. The badge shows
-   **CONNECTED** when the plotter answers.
-3. **Machine** page: jog to the bottom-left corner of the paper, then press
-   **Set zero**. Check the pen with **Pen up** and **Pen down**.
-4. **Draw** page: type the path of an SVG and press **Import**. The artwork is
-   scaled to fit the page, centred, and its strokes sorted.
-5. **Generate G-code**. The job panel shows the lines, the strokes and the
-   estimated plot time.
-6. **Simulate** page: press **Sim play** to watch the job. Change the speed with
-   the slider.
-7. **Draw** page: press **Plot**. **Pause** holds the machine, **Continue** goes
-   on, **Stop** lifts the pen and resets the controller. **Go home** returns the
-   pen to X0 Y0 after a stop or a pulled cable.
-8. Keep the G-code with **Save .gcode**; it goes to `~/.lyplotter/`.
-9. **Console** page: read the serial log kept in SQLite, or send one command.
-   Try `example/page-outline.svg` to check the page outline and the margin.
+1. **Connect**: pick the serial port and baud (115200 for the LY Drawbot) and press *Connect*. The badge shows **Connected / Connecting / Disconnected** and updates the moment you pull the cable.
+2. **Set the paper origin**: *Machine* tab → jog the pen to the bottom-left corner of the sheet (arrow buttons, or <kbd>Alt</kbd>+arrows, <kbd>Alt</kbd>+<kbd>Shift</kbd>+arrows for ×10) → *Set home here*. *Outline* traces the drawing's box pen-up to check placement.
+3. **Get a drawing**: *Design* tab → import an SVG, a photo, a G-code file, or generate a pattern. Paper defaults to **A4 portrait, 5 mm margin**; the art is scaled to fit and centred. Layers (one per stroke colour) get a pen number.
+4. **Look**: *Drawing* shows what will be plotted (ink and pen-up travel); *Simulator* replays it with play/pause/seek/speed; *G-code* lists the program.
+5. **Plot**: *Plot*, then *Pause* / *Continue* / *Stop*. With several layers the plot pauses (M0) so you can swap pens, then press *Continue*. *Stop* does feed-hold → soft reset → unlock → **pen up**.
+6. **Resume**: an interrupted plot (stop, error, unplugged cable, app closed) is offered as *Resume …* and in *Library → Plot history*. It restarts where the pen actually stopped and restores the pen state first. In the G-code tab you can also select a line and *Plot from line*.
 
-SVG notes: strokes and filled shapes are read (`path`, `line`, `rect`, `circle`,
-`ellipse`, `polyline`, `polygon`, and the `transform` attributes around them).
-**Text is not:** convert it to paths in Inkscape or Illustrator first. One layer
-is made per stroke colour, in file order, so a multi-pen drawing plots one pen
-at a time.
+Pen commands, speeds and dwell times are in the *Machine* tab (defaults: pen down `M3 S1000`, pen up `M5`, travel `F3000`, draw `F1000`). Everything is saved automatically in SQLite.
 
-## Tests
+## Features
 
-```sh
-go test ./... -count=1 -race     # unit and end-to-end tests
-go vet ./...
-```
+| Area | What you get |
+| --- | --- |
+| **Viewing** | Plotter drawing view with pen position and progress; page frame and origin; pen-up travel toggle; G-code list |
+| **Simulation** | Time-accurate simulator (play, pause, restart, seek, 1–200× speed) |
+| **Machine control** | Real-time Connected/Disconnected badge, port list that refreshes live, baud select, GRBL status (Idle/Run/Hold/Alarm), work position readout |
+| **Job control** | Plot, pause, continue, stop (pen up), pen-change pauses, resume after failure/restart, plot from line, progress and time estimate |
+| **Streaming** | GRBL character-counting streamer (127-byte buffer), error/alarm → safe stop, manual commands refused while plotting |
+| **Calibration** | Jog pad + keyboard jog, set home (G92), unlock, soft reset, pen up/down test, feed override ±10 %, pen up/down commands, draw/travel speed, dwell times |
+| **Vector input** | SVG (path, rect, circle, ellipse, line, polyline, polygon, groups, transforms, units, Inkscape layers by colour) |
+| **Raster → vector** | Photo to squiggle lines, hatching, or stippling |
+| **Generative art** | Spirograph, concentric rings, flow field, L-system, Lissajous (seeded, reproducible) |
+| **Path optimisation** | RDP simplify, join touching strokes, nearest-neighbour reorder with reversal (like vpype `linesimplify/linemerge/linesort`), min-length filter |
+| **Page layout** | A4 default; A3, A5, A6, Letter, square; landscape; margin; fit/centre; rotate 90°, mirror |
+| **Layers / pens** | One layer per colour, per-layer visibility and pen number |
+| **Persistence** | SQLite: settings, drawing library, plot history with progress, macros |
+| **Macros & console** | Editable macros (pen up/down/test, unlock, go to origin…); serial console with TX/RX log and command box |
+| **Release** | Linux, Windows and macOS builds from GitHub Actions |
 
-No hardware and no window are needed: the serial port is faked, and the window
-is driven with mygo's tester. The tests cover:
+### What was taken from where
 
-- the page maths (A4 default, fit, centre, flip, rotate, mirror),
-- the SVG reader (paths, shapes, groups, transforms, arcs),
-- the G-code writer and its reader, and the time estimate,
-- the stroke sort, join and simplify,
-- the GRBL protocol, the buffer, the status reports and pause/stop,
-- the machine's streaming, resume and stop,
-- the simulator's clock and its drawn strokes,
-- SQLite settings, drawings, progress and the console log,
-- the whole app: import, generate, connect, plot, pause, stop, simulate,
-- end to end: SVG file → page → optimisation → G-code → plotter → database.
+From the earlier attempt ([mindsgn/plotter](https://github.com/mindsgn/plotter)): GRBL + servo pen commands, A4 fit/centre, set-home workflow, SQLite persistence, abort = `!` + `Ctrl-X` + pen up, resume from last acknowledged line, character-counting streamer, CONNECTED/DISCONNECTED status.
 
-![the simulator, part way through a job](docs/simulator.png)
+From UGS: connect/baud/port list, DRO, jog pad and keyboard jog, reset zero / return to zero, soft reset, unlock, pause/resume/cancel, run from line, outline, feed override, console, macros, G-code open/export, progress and ETA.
 
-## Continuous integration
+Deliberately left out (CNC-only or out of scope): probing, surface auto-level, homing `$H` (the kit has no switches), 3D view, joystick/pendant/cloud plugins, firmware pickers for TinyG/Smoothie, Z axis.
 
-`.github/workflows/ci.yml` runs the tests with `-race` and a full build on
-Ubuntu, macOS and Windows for every push and pull request.
-`.github/workflows/release.yml` builds the macOS, Windows and Linux packages on
-a `v*` tag and attaches them to the GitHub release.
+## Project layout and contributing
 
-## Layout
+See [AGENTS.md](AGENTS.md) for the architecture, coding/testing/security rules and the mandatory per-feature workflow (branch → test → e2e test → implement → check → commit → push).
 
 ```
-main.go                 the window: one native window, one view
-e2e_test.go             end-to-end test, from SVG file to a plot
-internal/geom           page sizes, points, paths, matrices, fit and centre
-internal/svgpath        SVG parsing and path data
-internal/optimize       stroke sort (nearest first), join and simplify
-internal/gcode          G-code writer, reader, time estimate
-internal/grbl           serial port, GRBL protocol, status, buffer
-internal/machine        connect, jog, zero, pen, job streaming, pause, stop
-internal/sim            the simulator's clock and what it has drawn
-internal/store          SQLite: settings, drawings, progress, console
-internal/app            the window: the page, the simulator, the controls
-internal/virtual        a fake GRBL port, for tests and --virtual
-scripts/dev.sh          run the app in development
-scripts/build.sh        build the release
+main.go            internal/geom, page, svgimport, raster, generative, optimize, gcode, sim, grbl (stdlib only)
+internal/grbl/fakegrbl   simulated plotter    internal/serialport   real ports
+internal/store     SQLite                    internal/workspace    app model
+internal/view      MyGo UI                   e2e/                  user journeys
 ```
 
-## Data
+## Releasing
 
-Everything the app keeps is in `~/.lyplotter/`:
+Bump `version` in `mygo.json`, update `CHANGELOG.md`, then `git tag v0.1.0 && git push origin v0.1.0`. The *Release* workflow tests, builds Linux/Windows/macOS and attaches them to a draft GitHub release. macOS builds are unsigned unless you add signing identities (see the MyGo distribution docs).
 
-- `plotter.db`: settings, drawings with their G-code, plot progress, the serial
-  console. A plot that stopped can be reopened and resumed from its last line.
-- `*.gcode`: files saved with **Save .gcode**.
+## Tested how
 
-Set `LYPLOTTER_HOME` to use another folder.
+Unit tests cover every package; the end-to-end suite plugs the whole app (SQLite, pipeline, GRBL controller, serial protocol) into a simulated GRBL plotter that enforces GRBL's RX-buffer rules and records what the pen draws, then checks the ink against the drawing — including pen change, stop → resume, app restart → resume, and cable pulled mid-plot. The UI is tested headlessly with MyGo's tester.
 
-## If something goes wrong
+Not covered by automated tests: a physical LY Drawbot, real serial drivers, and rendering in an actual window on each OS. Do a first plot at low speed with the pen above the paper (Machine → *Pen up*, then raise it) to confirm direction, scale and pen servo values (`S1000` may need adjusting for your servo).
 
-- **No port in the list.** Install the CH340 driver, then unplug and replug the
-  USB cable. Press **Scan**.
-- **The port is busy.** Close other sender programs (UGS, the Arduino IDE's
-  serial monitor).
-- **The plotter does not move.** Check the state badge: `Alarm` needs an unlock
-  (`$X` in the console), `Hold` needs **Continue**.
-- **The pen does not lift.** Press **Pen up**, and check the pen command in
-  **Settings**. Some kits use `M3 S0` against `M3 S1000` for the two positions.
-- **Permission denied on Linux.** `sudo usermod -aG dialout $USER`, then log out
-  and in.
+## License
 
-## Credits
-
-- Machine and workflow notes: [mindsgn/plotter](https://github.com/mindsgn/plotter).
-- Behaviour studied, no code taken (GPL):
-  [Universal G-Code Sender](https://github.com/winder/Universal-G-Code-Sender).
-  The feature list is in [docs/features.md](docs/features.md).
-- Window, widgets, tester: [mygo](https://mygo.run).
-
-## Licence
-
-MIT.
+MIT — see [LICENSE](LICENSE).

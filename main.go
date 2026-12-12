@@ -1,51 +1,78 @@
+// Command plotter is a pen plotter controller and simulator for GRBL machines
+// such as the LY Drawbot, built with MyGo native UI and SQLite.
 package main
 
 import (
 	"log"
 	"os"
+	"path/filepath"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
-	"github.com/mindsgn/lyplotter/internal/app"
-	"github.com/mindsgn/lyplotter/internal/grbl"
-	"github.com/mindsgn/lyplotter/internal/machine"
-	"github.com/mindsgn/lyplotter/internal/store"
-	"github.com/mindsgn/lyplotter/internal/virtual"
+
+	"github.com/mindsgn/plotter/internal/grbl"
+	"github.com/mindsgn/plotter/internal/grbl/fakegrbl"
+	"github.com/mindsgn/plotter/internal/serialport"
+	"github.com/mindsgn/plotter/internal/store"
+	"github.com/mindsgn/plotter/internal/view"
+	"github.com/mindsgn/plotter/internal/workspace"
 )
 
-func main() {
-	st, err := store.Open(app.StorePath())
-	if err != nil {
-		log.Fatalf("cannot open the database: %v", err)
-	}
-	defer st.Close()
+// demoPort is a simulated GRBL plotter, so the whole app can be tried without
+// hardware. It is listed next to the real serial ports.
+const demoPort = "Demo plotter (simulated)"
 
-	a := app.New(st, newMachine())
+func main() {
+	hub := fakegrbl.NewHub()
+	hub.Add(demoPort, fakegrbl.NewDevice(fakegrbl.Options{Speedup: 8, StartupDelay: 300_000_000}))
+
+	list := func() ([]string, error) {
+		names, _ := hub.List()
+		real, err := serialport.List()
+		if err != nil {
+			real = nil
+		}
+		return append(names, real...), nil
+	}
+	open := func(name string, baud int) (grbl.Port, error) {
+		if name == demoPort {
+			return hub.Open(name, baud)
+		}
+		return serialport.Open(name, baud)
+	}
+
+	var ws *workspace.Workspace
 	mygo.App.WhenReady(func() {
+		dir, err := mygo.App.Path(mygo.PathUserData)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			log.Fatal(err)
+		}
+		st, err := store.Open(filepath.Join(dir, "plotter.db"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		ws, err = workspace.New(workspace.Config{Store: st, List: list, Open: open})
+		if err != nil {
+			log.Fatal(err)
+		}
+		app := &view.App{WS: ws, PortList: list}
 		mygo.NewWindow(mygo.WindowOptions{
 			Title:     "LY Plotter",
-			Width:     1180,
-			Height:    820,
-			MinWidth:  900,
+			Width:     1360,
+			Height:    860,
+			MinWidth:  980,
 			MinHeight: 620,
-			// Opens where the user left it last time.
-			StateKey: "main",
-			Content:  ui.View(a.View),
+			Content:   ui.View(app.Root),
 		})
 	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}
-}
-
-// newMachine returns the plotter manager. With LYPLOTTER_VIRTUAL=1 it drives a
-// virtual plotter that answers like GRBL, so the app can be tried with no
-// hardware.
-func newMachine() *machine.Manager {
-	if os.Getenv("LYPLOTTER_VIRTUAL") == "1" {
-		vp := virtual.New()
-		vp.SetDelay(2 * 1000 * 1000) // two milliseconds a line: a readable plot
-		return machine.NewWith(func(string, int) (grbl.Port, error) { return vp, nil })
+	if ws != nil {
+		ws.Close()
+		ws.Store.Close()
 	}
-	return machine.New()
 }

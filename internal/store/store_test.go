@@ -1,15 +1,14 @@
 package store
 
 import (
-	"database/sql"
+	"errors"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
 func open(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(filepath.Join(t.TempDir(), "plotter.db"))
+	s, err := Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -17,160 +16,140 @@ func open(t *testing.T) *Store {
 	return s
 }
 
-func TestDefaults(t *testing.T) {
+func TestSettings(t *testing.T) {
 	s := open(t)
-	got, err := s.Settings()
-	if err != nil {
+	if v, _ := s.GetSetting("baud", "115200"); v != "115200" {
+		t.Fatalf("default %q", v)
+	}
+	s.SetSetting("baud", "9600")
+	s.SetSetting("baud", "250000")
+	if v, _ := s.GetSetting("baud", ""); v != "250000" {
+		t.Fatalf("upsert %q", v)
+	}
+	type cfg struct {
+		Page   string
+		Margin float64
+	}
+	if err := s.SetJSON("cfg", cfg{"A4", 10}); err != nil {
 		t.Fatal(err)
 	}
-	if got.Page != "A4" {
-		t.Errorf("page %q, want A4", got.Page)
+	var got cfg
+	if ok, err := s.GetJSON("cfg", &got); !ok || err != nil || got.Page != "A4" || got.Margin != 10 {
+		t.Fatalf("%v %v %+v", ok, err, got)
 	}
-	if got.Baud != 115200 || got.DrawFeed != 750 || got.PenDown != "M3 S1000" {
-		t.Errorf("defaults %+v", got)
+	if ok, _ := s.GetJSON("missing", &got); ok {
+		t.Fatal("missing key must report ok=false")
 	}
 }
 
-func TestSettingsRoundTrip(t *testing.T) {
+func TestDrawingsCRUD(t *testing.T) {
 	s := open(t)
-	in := DefaultSettings()
-	in.Port = "/dev/ttyUSB0"
-	in.Baud = 9600
-	in.Page = "A3"
-	in.DrawFeed = 1200
-	in.Join = false
-	in.SimSpeed = 4
-	if err := s.SaveSettings(in); err != nil {
+	d := &Drawing{Name: "spiral", Source: "generative", Data: []byte{0, 1, 2, 255}}
+	if err := s.SaveDrawing(d); err != nil || d.ID == 0 {
+		t.Fatalf("%v %+v", err, d)
+	}
+	d.Name = "spiral 2"
+	if err := s.SaveDrawing(d); err != nil {
 		t.Fatal(err)
 	}
-	out, err := s.Settings()
-	if err != nil {
-		t.Fatal(err)
+	got, err := s.GetDrawing(d.ID)
+	if err != nil || got.Name != "spiral 2" || len(got.Data) != 4 || got.Data[3] != 255 {
+		t.Fatalf("%v %+v", err, got)
 	}
-	if out != in {
-		t.Errorf("got %+v, want %+v", out, in)
+	list, _ := s.ListDrawings()
+	if len(list) != 1 || list[0].Data != nil {
+		t.Fatalf("list %+v", list)
 	}
-	if !strings.Contains(out.Describe(), "A3") {
-		t.Errorf("describe %q", out.Describe())
-	}
-}
-
-func TestDrawingSaveLoadAndProgress(t *testing.T) {
-	s := open(t)
-	d, err := s.SaveDrawing(Drawing{Name: "square.svg", GCode: []string{"G21", "G90"}, Strokes: 4, DrawMM: 40})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if d.ID == 0 {
-		t.Fatal("no ID assigned")
-	}
-	got, err := s.LoadDrawing(d.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got.GCode) != 2 || got.GCode[0] != "G21" {
-		t.Errorf("gcode %v", got.GCode)
-	}
-	if got.Status != StatusImported {
-		t.Errorf("status %q", got.Status)
-	}
-	if err := s.SetProgress(d.ID, 12, 1.5, 2.5, StatusPaused); err != nil {
-		t.Fatal(err)
-	}
-	got, _ = s.LoadDrawing(d.ID)
-	if got.LastLine != 12 || got.LastX != 1.5 || got.Status != StatusPaused {
-		t.Errorf("progress %+v", got)
-	}
-	list, err := s.Drawings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(list) != 1 || list[0].Name != "square.svg" {
-		t.Errorf("drawings %v", list)
-	}
-	if !strings.Contains(list[0].Status, StatusPaused) {
-		t.Errorf("list status %q", list[0].Status)
-	}
-}
-
-func TestUnfinishedDrawing(t *testing.T) {
-	s := open(t)
-	if _, ok := s.UnfinishedDrawing(); ok {
-		t.Fatal("an empty store offered a drawing to resume")
-	}
-	a, _ := s.SaveDrawing(Drawing{Name: "a"})
-	b, _ := s.SaveDrawing(Drawing{Name: "b"})
-	_ = s.SetProgress(a.ID, 5, 0, 0, StatusDone)
-	_ = s.SetProgress(b.ID, 7, 1, 1, StatusPaused)
-	got, ok := s.UnfinishedDrawing()
-	if !ok || got.ID != b.ID || got.LastLine != 7 {
-		t.Errorf("resume offered %+v, want b at line 7", got)
-	}
-}
-
-func TestDeleteDrawing(t *testing.T) {
-	s := open(t)
-	d, _ := s.SaveDrawing(Drawing{Name: "gone"})
 	if err := s.DeleteDrawing(d.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.LoadDrawing(d.ID); err == nil {
-		t.Error("deleted drawing still loads")
+	if _, err := s.GetDrawing(d.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("%v", err)
+	}
+	if err := s.SaveDrawing(&Drawing{ID: 999, Name: "x", Source: "svg"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("update of a missing row: %v", err)
 	}
 }
 
-func TestConsole(t *testing.T) {
+func TestJobProgressAndResume(t *testing.T) {
 	s := open(t)
-	s.LogConsole(">", "G21")
-	s.LogConsole("<", "ok")
-	lines, err := s.Console(10)
-	if err != nil {
+	if _, err := s.LatestResumable(); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("%v", err)
+	}
+	d := &Drawing{Name: "d", Source: "svg", Data: []byte("x")}
+	s.SaveDrawing(d)
+	j := &Job{DrawingID: d.ID, Name: "plot 1", GCode: "G21\nG90\nM5", Total: 100}
+	if err := s.CreateJob(j); err != nil {
 		t.Fatal(err)
 	}
-	if len(lines) != 2 || lines[0] != "> G21" || lines[1] != "< ok" {
-		t.Errorf("console %v", lines)
+	s.UpdateJob(j.ID, 42, JobStopped, "")
+	r, err := s.LatestResumable()
+	if err != nil || r.ID != j.ID || r.Acked != 42 || !r.Resumable() || r.GCode != "G21\nG90\nM5" || r.DrawingID != d.ID {
+		t.Fatalf("%v %+v", err, r)
+	}
+	s.UpdateJob(j.ID, 100, JobDone, "")
+	if _, err := s.LatestResumable(); !errors.Is(err, ErrNotFound) {
+		t.Fatal("a finished job must not be resumable")
+	}
+	// deleting the drawing keeps the job
+	s.DeleteDrawing(d.ID)
+	if got, err := s.GetJob(j.ID); err != nil || got.DrawingID != 0 {
+		t.Fatalf("%v %+v", err, got)
+	}
+	jobs, _ := s.ListJobs(10)
+	if len(jobs) != 1 || jobs[0].GCode != "" {
+		t.Fatalf("%+v", jobs)
+	}
+	if err := s.DeleteJob(j.ID); err != nil {
+		t.Fatal(err)
 	}
 }
 
-// An older build may have made settings with other columns. Opening that
-// database must make the current table, not fail on every save.
-func TestOldSettingsTableIsUpgraded(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "plotter.db")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
+func TestMacrosSeededOnceAndEditable(t *testing.T) {
+	s := open(t)
+	ms, _ := s.ListMacros()
+	if len(ms) != len(DefaultMacros) || ms[0].Name != "Pen up" || ms[0].Body != "M5" {
+		t.Fatalf("%+v", ms)
+	}
+	m := Macro{Name: "Pen up", Body: "x"}
+	if err := s.SaveMacro(&m); err == nil {
+		t.Fatal("duplicate names must be rejected")
+	}
+	n := Macro{Name: "Corner", Body: "G1 X0 Y297", Sort: 9}
+	if err := s.SaveMacro(&n); err != nil || n.ID == 0 {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`CREATE TABLE settings (id INTEGER PRIMARY KEY, port TEXT, baud INTEGER)`); err != nil {
-		t.Fatal(err)
+	n.Body = "G1 X0 Y200"
+	s.SaveMacro(&n)
+	s.DeleteMacro(ms[0].ID)
+	ms, _ = s.ListMacros()
+	if len(ms) != len(DefaultMacros) || ms[len(ms)-1].Body != "G1 X0 Y200" {
+		t.Fatalf("%+v", ms)
 	}
-	db.Close()
+	if err := s.SaveMacro(&Macro{}); err == nil {
+		t.Fatal("empty name")
+	}
+}
 
+func TestPersistsAcrossReopenWithoutReseeding(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "plotter.db")
 	s, err := Open(path)
 	if err != nil {
-		t.Fatalf("open an old database: %v", err)
+		t.Fatal(err)
 	}
-	defer s.Close()
-	in := DefaultSettings()
-	in.Page = "A3"
-	if err := s.SaveSettings(in); err != nil {
-		t.Fatalf("save settings after the upgrade: %v", err)
-	}
-	out, err := s.Settings()
+	s.SetSetting("k", "v")
+	ms, _ := s.ListMacros()
+	s.DeleteMacro(ms[0].ID)
+	s.Close()
+	s2, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.Page != "A3" {
-		t.Errorf("page %q, want A3", out.Page)
+	defer s2.Close()
+	if v, _ := s2.GetSetting("k", ""); v != "v" {
+		t.Fatal("setting lost")
 	}
-}
-
-func TestUnknownPageKeepsDefault(t *testing.T) {
-	s := open(t)
-	if err := s.SaveSettings(Settings{}); err != nil {
-		t.Fatal(err)
-	}
-	got, _ := s.Settings()
-	if got.PenDown == "" {
-		t.Error("an empty setting wiped the pen command")
+	if ms2, _ := s2.ListMacros(); len(ms2) != len(DefaultMacros)-1 {
+		t.Fatalf("defaults were re-seeded: %d", len(ms2))
 	}
 }

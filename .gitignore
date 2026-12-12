@@ -1,1 +1,10 @@
-build
+out/
+dist/
+.mygo/
+*.db
+*.db-journal
+*.test
+coverage.out
+.DS_Store
+.idea/
+.vscode/

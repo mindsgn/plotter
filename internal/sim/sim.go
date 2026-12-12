@@ -1,217 +1,140 @@
-// Package sim plays a job without a plotter, so the drawing can be watched on
-// screen before the paper goes in.
+// Package sim replays a parsed program in simulated time so the UI can show
+// the pen moving without a machine attached.
 package sim
 
 import (
+	"sort"
 	"time"
 
-	"github.com/mindsgn/lyplotter/internal/gcode"
-	"github.com/mindsgn/lyplotter/internal/geom"
+	"github.com/mindsgn/plotter/internal/gcode"
+	"github.com/mindsgn/plotter/internal/geom"
 )
 
-// Simulator moves a pen through a job at the job's own feeds. It holds no
-// timers: the interface calls Step with the time that passed.
-type Simulator struct {
-	segs []gcode.Segment
-	// total is how long the whole job takes at speed 1.
-	total time.Duration
-
-	at   int
-	done float64
-	pos  geom.Vec
-	// speed multiplies the job's own feed.
-	speed    float64
-	playing  bool
-	elapsed  time.Duration
-	finished bool
+// Sim is a play/pause/seek clock over a program's segments.
+type Sim struct {
+	segs    []gcode.Segment
+	cum     []float64 // cumulative end time of each segment, seconds
+	t       float64
+	speed   float64
+	playing bool
 }
 
-// New returns a simulator ready at the start of the job.
-func New(segs []gcode.Segment) *Simulator {
-	s := &Simulator{segs: segs, speed: 1, total: gcode.Estimate(segs)}
-	if len(segs) > 0 {
-		s.pos = segs[0].From
+// New prepares a simulation. Speed 1 is real time.
+func New(segs []gcode.Segment) *Sim {
+	s := &Sim{segs: segs, speed: 1, cum: make([]float64, len(segs))}
+	var t float64
+	for i, g := range segs {
+		t += g.Seconds()
+		s.cum[i] = t
 	}
 	return s
 }
 
-// Segments returns the job the simulator plays.
-func (s *Simulator) Segments() []gcode.Segment { return s.segs }
-
-// Total returns how long the job takes at speed 1.
-func (s *Simulator) Total() time.Duration { return s.total }
-
-// Position returns where the pen is, in page millimetres.
-func (s *Simulator) Position() geom.Vec { return s.pos }
-
-// PenDown reports whether the simulated pen touches the page.
-func (s *Simulator) PenDown() bool {
-	if s.at >= len(s.segs) {
-		return false
+// Total simulated duration in seconds.
+func (s *Sim) Total() float64 {
+	if len(s.cum) == 0 {
+		return 0
 	}
-	return s.segs[s.at].Draw
+	return s.cum[len(s.cum)-1]
 }
 
-// Playing reports whether the clock runs.
-func (s *Simulator) Playing() bool { return s.playing }
+// Time is the current position on the timeline in seconds.
+func (s *Sim) Time() float64 { return s.t }
 
-// Finished reports whether the whole job has played.
-func (s *Simulator) Finished() bool { return s.finished || len(s.segs) == 0 }
+// Progress is Time/Total in [0,1].
+func (s *Sim) Progress() float64 {
+	if s.Total() == 0 {
+		return 0
+	}
+	return s.t / s.Total()
+}
 
-// Play starts or resumes the job.
-func (s *Simulator) Play() {
-	if s.Finished() {
-		s.Restart()
+// Done reports whether the end was reached.
+func (s *Sim) Done() bool { return s.t >= s.Total() }
+
+// Playing reports whether Advance moves time.
+func (s *Sim) Playing() bool { return s.playing }
+
+// Play starts, or restarts from the beginning when the end was reached.
+func (s *Sim) Play() {
+	if s.Done() {
+		s.t = 0
 	}
 	s.playing = true
 }
 
-// Pause stops the clock; Play picks it up where it stopped.
-func (s *Simulator) Pause() { s.playing = false }
+// Pause freezes the clock.
+func (s *Sim) Pause() { s.playing = false }
 
-// Toggle plays a paused job and pauses a playing one.
-func (s *Simulator) Toggle() {
-	if s.playing {
-		s.Pause()
-	} else {
-		s.Play()
+// Reset rewinds and pauses.
+func (s *Sim) Reset() { s.t, s.playing = 0, false }
+
+// SetSpeed sets the playback multiplier (clamped to 0.1…1000).
+func (s *Sim) SetSpeed(x float64) {
+	if x < 0.1 {
+		x = 0.1
 	}
+	if x > 1000 {
+		x = 1000
+	}
+	s.speed = x
 }
 
-// Restart puts the pen back at the start and pauses.
-func (s *Simulator) Restart() {
-	s.at, s.done, s.elapsed, s.finished = 0, 0, 0, false
-	s.pos = geom.Vec{}
-	if len(s.segs) > 0 {
-		s.pos = s.segs[0].From
+// Speed returns the playback multiplier.
+func (s *Sim) Speed() float64 { return s.speed }
+
+// Seek moves to a fraction of the timeline.
+func (s *Sim) Seek(frac float64) {
+	if frac < 0 {
+		frac = 0
 	}
-	s.playing = false
+	if frac > 1 {
+		frac = 1
+	}
+	s.t = frac * s.Total()
 }
 
-// SetSpeed sets the multiplier of the job's feeds; 0.1 is ten times slower.
-func (s *Simulator) SetSpeed(v float64) {
-	if v > 0 {
-		s.speed = v
-	}
-}
-
-// Speed returns the multiplier.
-func (s *Simulator) Speed() float64 { return s.speed }
-
-// Elapsed returns how much of the job has played, at speed 1.
-func (s *Simulator) Elapsed() time.Duration { return s.elapsed }
-
-// Progress returns how much of the job's time has passed, from 0 to 1.
-func (s *Simulator) Progress() float64 {
-	if s.finished {
-		return 1
-	}
-	if s.total <= 0 {
-		if s.at >= len(s.segs) {
-			return 1
-		}
-		return float64(s.at) / float64(len(s.segs))
-	}
-	p := float64(s.elapsed) / float64(s.total)
-	return min(max(p, 0), 1)
-}
-
-// Step moves the pen by the time that passed, while the job plays. It returns
-// whether anything moved.
-func (s *Simulator) Step(dt time.Duration) bool {
-	if !s.playing || dt <= 0 || s.Finished() {
-		return false
-	}
-	before := s.pos
-	left := dt.Seconds() * s.speed
-	for left > 0 && s.at < len(s.segs) {
-		seg := s.segs[s.at]
-		feed := seg.Feed
-		if feed <= 0 {
-			feed = 1000
-		}
-		per := feed / 60 // millimetres a second
-		length := seg.From.Dist(seg.To)
-		rest := length - s.done
-		if per*left >= rest {
-			left -= rest / per
-			s.at++
-			s.done = 0
-			s.pos = seg.To
-			if s.at >= len(s.segs) {
-				s.finished = true
-				s.playing = false
-				break
-			}
-			continue
-		}
-		s.done += per * left
-		left = 0
-		if length > 0 {
-			f := s.done / length
-			s.pos = geom.Vec{
-				X: seg.From.X + (seg.To.X-seg.From.X)*f,
-				Y: seg.From.Y + (seg.To.Y-seg.From.Y)*f,
-			}
-		}
-	}
-	s.elapsed += dt
-	return s.pos != before
-}
-
-// Drawn returns the strokes of the job that have played, for the view: each
-// stretch of pen-down moves becomes one path, and the stroke under the pen
-// ends where the pen is.
-func (s *Simulator) Drawn() []geom.Path {
-	var (
-		out []geom.Path
-		cur geom.Path
-		on  bool
-	)
-	flush := func() {
-		if on && len(cur.Points) > 1 {
-			out = append(out, cur)
-		}
-		cur, on = geom.Path{}, false
-	}
-	for i := 0; i < min(s.at, len(s.segs)); i++ {
-		seg := s.segs[i]
-		if !seg.Draw {
-			flush()
-			continue
-		}
-		if !on {
-			cur = geom.Path{Points: []geom.Vec{seg.From}}
-			on = true
-		}
-		cur.Points = append(cur.Points, seg.To)
-	}
-	if s.at < len(s.segs) && s.segs[s.at].Draw && s.done > 0 {
-		seg := s.segs[s.at]
-		if !on {
-			cur = geom.Path{Points: []geom.Vec{seg.From}}
-			on = true
-		}
-		cur.Points = append(cur.Points, s.pos)
-	}
-	flush()
-	return out
-}
-
-// Seek moves the pen to a fraction of the job's time, as dragging the progress
-// bar does, and keeps playing or paused as it was.
-func (s *Simulator) Seek(f float64) {
-	f = min(max(f, 0), 1)
-	s.Restart()
-	if f <= 0 {
+// Advance moves the clock by dt (scaled by speed) while playing.
+func (s *Sim) Advance(dt time.Duration) {
+	if !s.playing {
 		return
 	}
-	want := time.Duration(float64(s.total) * f)
-	s.playing = true
-	s.Step(want)
-	s.elapsed = want
-	if f >= 1 {
-		s.finished = true
+	s.t += dt.Seconds() * s.speed
+	if s.t >= s.Total() {
+		s.t = s.Total()
 		s.playing = false
 	}
+}
+
+// View is the machine state at the current time.
+type View struct {
+	Pos     geom.Point
+	PenDown bool
+	Done    int        // segments fully executed
+	Head    geom.Point // end of the partial segment drawn so far (== Pos)
+	From    geom.Point // start of the current partial segment
+	Current int        // index of the segment in progress, -1 if none
+}
+
+// View reports where the pen is.
+func (s *Sim) View() View {
+	if len(s.segs) == 0 {
+		return View{Current: -1}
+	}
+	i := sort.Search(len(s.cum), func(k int) bool { return s.cum[k] > s.t })
+	if i >= len(s.segs) {
+		last := s.segs[len(s.segs)-1]
+		return View{Pos: last.B, Head: last.B, From: last.B, Done: len(s.segs), Current: -1}
+	}
+	g := s.segs[i]
+	start := 0.0
+	if i > 0 {
+		start = s.cum[i-1]
+	}
+	frac := 0.0
+	if d := s.cum[i] - start; d > 0 {
+		frac = (s.t - start) / d
+	}
+	pos := geom.Point{X: g.A.X + (g.B.X-g.A.X)*frac, Y: g.A.Y + (g.B.Y-g.A.Y)*frac}
+	return View{Pos: pos, Head: pos, From: g.A, PenDown: g.Draw, Done: i, Current: i}
 }

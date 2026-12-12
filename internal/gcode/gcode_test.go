@@ -1,168 +1,145 @@
 package gcode
 
 import (
-	"os"
-	"path/filepath"
+	"math"
 	"strings"
 	"testing"
 
-	"github.com/mindsgn/lyplotter/internal/geom"
+	"github.com/mindsgn/plotter/internal/geom"
 )
 
-func sample() geom.Drawing {
-	return geom.Drawing{Layers: []geom.Layer{
-		{Name: "Pen 1", Color: "#000000", Paths: []geom.Path{
-			{Points: []geom.Vec{{X: 0, Y: 0}, {X: 10, Y: 0}, {X: 10, Y: 10}}},
-			{Points: []geom.Vec{{X: 20, Y: 20}, {X: 30, Y: 20}}},
-		}},
-		{Name: "Pen 2", Color: "#ff0000", Paths: []geom.Path{
-			{Points: []geom.Vec{{X: 5, Y: 5}, {X: 6, Y: 6}}},
-		}},
-	}}
+func sampleLayers() []geom.Layer {
+	return []geom.Layer{{Name: "black", Pen: 1, Visible: true, Paths: []geom.Polyline{
+		{{X: 10, Y: 10}, {X: 20, Y: 10}, {X: 20, Y: 20}},
+		{{X: 30, Y: 30}, {X: 40, Y: 30}},
+	}}}
 }
 
-func TestGenerateHeaderAndPen(t *testing.T) {
-	lines, err := Generate(sample(), Default(geom.A4))
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := strings.Join(lines, "\n")
-	for _, want := range []string{"G21", "G90", "M5 ; pen up", "M3 S1000 ; pen down", "G4 P0.2", "F750", "; end"} {
+func TestGenerateStructure(t *testing.T) {
+	g := Generate(sampleLayers(), Default())
+	text := strings.Join(g, "\n")
+	for _, want := range []string{"G21", "G90", "M3 S1000", "M5", "G4 P0.200", "G1 X10.000 Y10.000 F3000.000", "G1 X20.000 Y10.000 F1000.000"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in:\n%s", want, text)
 		}
 	}
-	if got := strings.Count(text, "M3 S1000"); got != 3 {
-		t.Errorf("pen down %d times, want 3 (three strokes)", got)
+	if strings.Count(text, "M3 S1000") != 2 {
+		t.Error("one pen-down per stroke")
 	}
-	if !strings.Contains(text, "; change to pen 2") {
-		t.Error("no pen change note for the second layer")
-	}
-}
-
-func TestGenerateNumbers(t *testing.T) {
-	lines, _ := Generate(sample(), Default(geom.A4))
-	joined := strings.Join(lines, "\n")
-	if strings.Contains(joined, "X10.000") {
-		t.Errorf("trailing zeroes kept:\n%s", joined)
-	}
-	if !strings.Contains(joined, "G1 X10 Y0 F750") {
-		t.Errorf("move not written as expected:\n%s", joined)
+	// Feed must only be emitted when it changes.
+	if strings.Count(text, "F1000.000") != 1 && strings.Count(text, "F1000.000") != 2 {
+		t.Errorf("redundant feed words:\n%s", text)
 	}
 }
 
-func TestGenerateRejectsBadOptions(t *testing.T) {
-	o := Default(geom.A4)
-	o.DrawFeed = 0
-	if _, err := Generate(sample(), o); err == nil {
-		t.Error("want an error for a zero draw feed")
+func TestPenAlwaysUpAtEnd(t *testing.T) {
+	g := Clean(Generate(sampleLayers(), Default()))
+	prog := Parse(g, 3000)
+	if StateAt(g, len(g), 3000).PenDown {
+		t.Fatal("pen left down")
 	}
-	if _, err := Generate(geom.Drawing{}, Default(geom.A4)); err == nil {
-		t.Error("want an error for an empty drawing")
+	if prog.Stats.Strokes != 2 {
+		t.Fatalf("strokes %d", prog.Stats.Strokes)
 	}
 }
 
-func TestLineMovesMapEachLineToItsMove(t *testing.T) {
-	lines := []string{
-		"; LY plotter job",
-		"G21",
-		"G0 X5 Y0 F3000",
-		"M3 S1000",
-		"G1 X10 Y0 F600",
-		"M5",
+func TestRoundTripLengths(t *testing.T) {
+	layers := sampleLayers()
+	prog := Parse(Clean(Generate(layers, Default())), 3000)
+	if math.Abs(prog.Stats.DrawLen-30) > 1e-6 {
+		t.Fatalf("draw length %.3f, want 30", prog.Stats.DrawLen)
 	}
-	segs, at := LineMoves(lines)
-	if len(segs) != 2 {
-		t.Fatalf("%d moves, want 2", len(segs))
+	// travel: 0,0 -> 10,10 ; 20,20 -> 30,30 ; 40,30 -> 0,0
+	want := math.Hypot(10, 10) + math.Hypot(10, 10) + 50
+	if math.Abs(prog.Stats.TravelLen-want) > 1e-6 {
+		t.Fatalf("travel %.3f want %.3f", prog.Stats.TravelLen, want)
 	}
-	want := []int{-1, -1, 0, -1, 1, -1}
-	for i := range at {
-		if at[i] != want[i] {
-			t.Errorf("line %d starts move %d, want %d", i, at[i], want[i])
+	if !prog.HasBound || prog.Bounds.Max.X != 40 {
+		t.Fatalf("bounds %v", prog.Bounds)
+	}
+	// time: 30mm @1000 + travel @3000 + 2 dwell pairs (0.2+0.1)
+	wantT := 30.0/1000*60 + (want)/3000*60 + 2*0.3
+	if math.Abs(prog.Stats.Seconds-wantT) > 1e-6 {
+		t.Fatalf("seconds %.3f want %.3f", prog.Stats.Seconds, wantT)
+	}
+}
+
+func TestLayerPauseAndHidden(t *testing.T) {
+	ls := []geom.Layer{
+		{Name: "a", Pen: 1, Visible: true, Paths: []geom.Polyline{{{X: 0, Y: 0}, {X: 1, Y: 0}}}},
+		{Name: "hidden", Pen: 2, Visible: false, Paths: []geom.Polyline{{{X: 0, Y: 0}, {X: 9, Y: 9}}}},
+		{Name: "b(x)", Pen: 3, Visible: true, Paths: []geom.Polyline{{{X: 5, Y: 5}, {X: 6, Y: 5}}}},
+	}
+	g := strings.Join(Generate(ls, Default()), "\n")
+	if strings.Count(g, "M0") != 1 || strings.Contains(g, "9.000") {
+		t.Fatalf("unexpected output:\n%s", g)
+	}
+	if strings.Contains(g, "(x)") {
+		t.Error("parentheses in layer names must be sanitised")
+	}
+}
+
+func TestCleanStripsComments(t *testing.T) {
+	got := Clean([]string{"G1 X1 (move) Y2 ; tail", "", "  ", "(only comment)", " M5 "})
+	if len(got) != 2 || got[0] != "G1 X1  Y2" || got[1] != "M5" {
+		t.Fatalf("%q", got)
+	}
+}
+
+func TestParseUnitsRelativeAndArcs(t *testing.T) {
+	prog := Parse([]string{"G20", "G91", "G1 X1 Y0 F10", "G1 X0 Y1"}, 3000)
+	last := prog.Segments[len(prog.Segments)-1]
+	if math.Abs(last.B.X-25.4) > 1e-9 || math.Abs(last.B.Y-25.4) > 1e-9 {
+		t.Fatalf("inch + relative failed: %v", last.B)
+	}
+	arc := Parse([]string{"G90", "G1 X10 Y0 F1000", "G3 X0 Y0 I-5 J0"}, 3000)
+	var maxY float64
+	for _, s := range arc.Segments {
+		maxY = math.Max(maxY, s.B.Y)
+	}
+	if math.Abs(maxY-5) > 0.1 {
+		t.Fatalf("ccw arc should bulge to y=5, got %.2f", maxY)
+	}
+}
+
+func TestResumeLinesRestoresPenAndPosition(t *testing.T) {
+	lines := Clean(Generate(sampleLayers(), Default()))
+	// resume in the middle of the first stroke: find the second draw move
+	n := 0
+	for i, l := range lines {
+		if strings.HasPrefix(l, "G1 X20.000 Y10.000") {
+			n = i + 1
 		}
 	}
-	if !segs[1].Draw {
-		t.Error("the second move should draw")
+	r := ResumeLines(lines, n, 3000)
+	if r[2] != "M5" || !strings.HasPrefix(r[3], "G1 X20.000 Y10.000") {
+		t.Fatalf("preamble wrong: %v", r[:6])
+	}
+	if r[4] != "M3 S1000" {
+		t.Fatalf("pen must be lowered again: %v", r[:6])
+	}
+	if got := ResumeLines(lines, 0, 3000); len(got) != len(lines) {
+		t.Fatal("n=0 resumes the whole program")
 	}
 }
 
-func TestSegmentsRoundTrip(t *testing.T) {
-	lines, _ := Generate(sample(), Default(geom.A4))
-	segs := Segments(lines)
-	if len(segs) == 0 {
-		t.Fatal("no segments")
-	}
-	var drawn int
-	for _, s := range segs {
+func TestLocateLine(t *testing.T) {
+	lines := Clean(Generate(sampleLayers(), Default()))
+	prog := Parse(lines, 3000)
+	// The pen is half way along the first drawn segment (10,10)->(20,10).
+	var first int
+	for _, s := range prog.Segments {
 		if s.Draw {
-			drawn++
+			first = s.Line
+			break
 		}
 	}
-	// Two moves in the first stroke, one in the second, one in the third.
-	if drawn != 4 {
-		t.Errorf("drawn segments %d, want 4", drawn)
+	got := prog.LocateLine(geom.Point{X: 15, Y: 10}, len(lines)-1, len(lines))
+	if got != first {
+		t.Fatalf("located line %d, want %d (%q)", got, first, lines[first])
 	}
-	sum := Summarize(segs)
-	if sum.Strokes != 3 {
-		t.Errorf("strokes %d, want 3", sum.Strokes)
-	}
-	// 20 mm square side and twice 10 mm, plus a 1.4 mm diagonal.
-	if sum.DrawMM < 31 || sum.DrawMM > 32 {
-		t.Errorf("drawn length %v, want about 31.4", sum.DrawMM)
-	}
-	if sum.Time <= 0 {
-		t.Error("no time estimate")
-	}
-	if sum.AirMM <= 0 {
-		t.Error("no air travel")
-	}
-}
-
-func TestSegmentsIgnoresJunk(t *testing.T) {
-	segs := Segments([]string{"", "; hi", "$$", "G2 X5 Y5 I1 J1", "G1 X2 Y2 ; go"})
-	if len(segs) != 1 {
-		t.Fatalf("segments %v, want one", segs)
-	}
-	if segs[0].To != (geom.Vec{X: 2, Y: 2}) {
-		t.Errorf("move to %v", segs[0].To)
-	}
-}
-
-func TestG92SetsPosition(t *testing.T) {
-	segs := Segments([]string{"G92 X5 Y5", "M3 S1000", "G1 X6 Y5"})
-	if len(segs) != 1 || !segs[0].Draw {
-		t.Fatalf("segments %v", segs)
-	}
-	if segs[0].From != (geom.Vec{X: 5, Y: 5}) {
-		t.Errorf("from %v, want 5,5", segs[0].From)
-	}
-}
-
-func TestEstimate(t *testing.T) {
-	// 750 mm at 750 mm/min is one minute.
-	segs := []Segment{{From: geom.Vec{}, To: geom.Vec{X: 750}, Draw: true, Feed: 750}}
-	if got := Estimate(segs); got.Seconds() < 59 || got.Seconds() > 61 {
-		t.Errorf("estimate %v, want about a minute", got)
-	}
-	if got := Duration(90 * 1000 * 1000 * 1000); got != "1 min 30 s" {
-		t.Errorf("duration %q", got)
-	}
-	if got := Duration(500); got != "<1 s" {
-		t.Errorf("duration %q", got)
-	}
-}
-
-func TestSave(t *testing.T) {
-	lines, _ := Generate(sample(), Default(geom.A4))
-	p := filepath.Join(t.TempDir(), "job.gcode")
-	if err := Save(p, lines); err != nil {
-		t.Fatal(err)
-	}
-	got, err := os.ReadFile(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Count(string(got), "\n") != len(lines) {
-		t.Errorf("saved %d lines, want %d", strings.Count(string(got), "\n"), len(lines))
+	// A window that excludes the segment must not return a line outside it.
+	if l := prog.LocateLine(geom.Point{X: 15, Y: 10}, 3, 1); l < 2 || l > 3 {
+		t.Fatalf("window not respected: %d", l)
 	}
 }
