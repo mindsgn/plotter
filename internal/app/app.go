@@ -48,6 +48,7 @@ type App struct {
 	progress   *ui.Signal[float64]
 	message    *ui.Signal[string]
 	svgText    *ui.Signal[string]
+	scalePct   *ui.Signal[float64]
 	artName    *ui.Signal[string]
 	artInfo    *ui.Signal[string]
 	pageName   *ui.Signal[string]
@@ -84,6 +85,9 @@ type App struct {
 	// pick asks for a file to open and returns its path, or "" when the
 	// user cancels. Tests replace it with a fake.
 	pick func() (string, error)
+	// appliedScale is the size the drawing was last scaled to, so the
+	// slider can scale from there instead of compounding every step.
+	appliedScale float64
 
 	mu     sync.Mutex
 	ctx    *ui.Context
@@ -166,6 +170,8 @@ func (a *App) signals() {
 	a.progress = ui.NewSignal(0.0)
 	a.message = ui.NewSignal("Import an SVG, then generate the G-code.")
 	a.svgText = ui.NewSignal("")
+	a.scalePct = ui.NewSignal(100.0)
+	a.appliedScale = 1
 	a.artName = ui.NewSignal("No drawing")
 	a.artInfo = ui.NewSignal("A4 · 210 × 297 mm · 5 mm margin")
 	a.pageName = ui.NewSignal("A4")
@@ -397,6 +403,7 @@ func (a *App) setDrawing(d geom.Drawing, name string) {
 	s := a.settings()
 	page := geom.PageSize(s.Page)
 	fitted := d.FitPage(page, s.Margin)
+	a.resetView()
 	a.mu.Lock()
 	a.lines, a.segs = nil, nil
 	a.drawn, a.plotAt = nil, 0
@@ -447,17 +454,56 @@ func (a *App) Mirror() {
 // setArt fits a changed drawing to the page and shows it.
 func (a *App) setArt(art geom.Drawing) {
 	page := geom.PageSize(a.pageName.Peek())
-	a.artwork.Set(art.FitPage(page, floatSetting(a.marginTxt, 5)))
+	a.showArt(art.FitPage(page, floatSetting(a.marginTxt, 5)))
+	a.resetView()
+}
+
+// showArt makes art the drawing of the window and clears the job made from
+// the old one, whose G-code no longer matches it. It does not fit the drawing
+// to the page: callers that change its place or size keep it where it is.
+func (a *App) showArt(art geom.Drawing) {
+	a.artwork.Set(art)
 	a.mu.Lock()
 	a.lines, a.segs, a.moveAt = nil, nil, nil
+	a.drawn, a.plotAt = nil, 0
 	a.mu.Unlock()
 	a.plotted.Set(nil)
 	a.simPlotted.Set(nil)
+	a.simPen.Set(geom.Vec{})
+	a.simDown.Set(false)
 	a.jobStatus.Set("READY")
 	a.progress.Set(0)
 	a.jobInfo.Set("No job")
-	a.artInfo.Set(fmt.Sprintf("%s · %s · %d strokes · %.0f mm of ink",
-		a.artName.Peek(), pageLabel(page), len(art.Paths()), art.Length()))
+	a.updateArtInfo()
+}
+
+// resetView puts the size slider back to 100% and forgets a drag in progress,
+// for a drawing that was just imported, fitted or turned.
+func (a *App) resetView() {
+	a.scalePct.Set(100)
+	a.appliedScale = 1
+}
+
+// Scale resizes the drawing by the size slider. It scales from the size the
+// drawing was last set to, so moving the slider back and forth does not
+// compound.
+func (a *App) Scale() {
+	art := a.artwork.Peek()
+	if art.Empty() {
+		a.message.Set("Import an SVG first.")
+		return
+	}
+	target := a.scalePct.Peek() / 100
+	if target <= 0 || a.appliedScale <= 0 {
+		return
+	}
+	f := target / a.appliedScale
+	a.appliedScale = target
+	if f == 1 {
+		return
+	}
+	a.showArt(art.Scale(f))
+	a.message.Set(fmt.Sprintf("Size %.0f%%.", a.scalePct.Peek()))
 }
 
 // Generate makes the G-code for the drawing and the simulator for it.

@@ -129,6 +129,11 @@ func (a *App) drawSide() {
 			ui.Button("Import").OnClick(a.importField)
 			ui.Button("Generate G-code").OnClick(a.Generate)
 		})
+		ui.Row().Style(s.Of(s.Gap(8), s.Align(s.Center))).Children(func() {
+			ui.Text("Size").Style(labelStyle).Style(s.Width(32))
+			ui.Slider(a.scalePct, 10, 200).Label("Drawing size").Style(s.Grow(1)).OnChange(a.Scale)
+			ui.Text(func() string { return fmt.Sprintf("%.0f%%", a.scalePct.Get()) }).Style(labelStyle).Style(s.Width(42))
+		})
 		ui.Row().Style(s.Of(s.Gap(8), s.Wrap(true))).Children(func() {
 			ui.Button("Save .gcode").OnClick(a.SaveGCode)
 			ui.Button("Fit to page").OnClick(a.applyPage)
@@ -173,6 +178,7 @@ func (a *App) applyPage() {
 	page := geom.PageSize(a.pageName.Peek())
 	margin := floatSetting(a.marginTxt, 5)
 	a.artwork.Set(art.FitPage(page, margin))
+	a.resetView()
 	a.updateArtInfo()
 	a.message.Set(fmt.Sprintf("Fitted to %s with a %.0f mm margin.", a.pageName.Peek(), margin))
 	a.SaveSettings()
