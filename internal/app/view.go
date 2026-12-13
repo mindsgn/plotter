@@ -97,8 +97,9 @@ func (a *App) footer() {
 // drawPage is the artwork page: the drawing and what can be done with it.
 func (a *App) drawPage() {
 	ui.Row().Style(bodyStyle).Children(func() {
-		canvas := ui.Box().Style(canvasStyle)
+		canvas := ui.Box().Style(canvasStyle).Label("Drawing canvas")
 		canvas.Draw(a.paintDraw)
+		canvas.OnPointer(func(ev ui.PointerEvent) { a.dragCanvas(ev, canvas.Bounds()) })
 		// A Draw function paints untracked, so the canvas asks for a new
 		// frame whenever one of the values it paints changes.
 		ui.Effect(func() {

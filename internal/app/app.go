@@ -88,6 +88,10 @@ type App struct {
 	// appliedScale is the size the drawing was last scaled to, so the
 	// slider can scale from there instead of compounding every step.
 	appliedScale float64
+	// dragging is a pointer drag on the canvas in progress, and dragAt the
+	// page point it was last at.
+	dragging bool
+	dragAt   geom.Vec
 
 	mu     sync.Mutex
 	ctx    *ui.Context
@@ -482,6 +486,7 @@ func (a *App) showArt(art geom.Drawing) {
 func (a *App) resetView() {
 	a.scalePct.Set(100)
 	a.appliedScale = 1
+	a.dragging = false
 }
 
 // Scale resizes the drawing by the size slider. It scales from the size the

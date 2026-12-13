@@ -46,6 +46,18 @@ func (v viewport) pt(p geom.Vec) (float32, float32) {
 	return v.x + float32(p.X)*v.sc, v.y + float32(v.page.H-p.Y)*v.sc
 }
 
+// pageAt returns the page point drawn at window point (x, y), the inverse of
+// pt.
+func (v viewport) pageAt(x, y float32) geom.Vec {
+	if v.sc <= 0 {
+		return geom.Vec{}
+	}
+	return geom.Vec{
+		X: float64((x - v.x) / v.sc),
+		Y: float64(v.page.H) - float64((y-v.y)/v.sc),
+	}
+}
+
 // screen returns the points of a path in the window.
 func (v viewport) screen(p geom.Path) [][2]float32 {
 	out := make([][2]float32, 0, len(p.Points))
@@ -54,6 +66,38 @@ func (v viewport) screen(p geom.Path) [][2]float32 {
 		out = append(out, [2]float32{x, y})
 	}
 	return out
+}
+
+// dragCanvas moves the drawing while the pointer drags on the canvas. bounds
+// is the canvas box in the window, where the page is drawn, so a pointer move
+// becomes a move in millimetres.
+func (a *App) dragCanvas(ev ui.PointerEvent, bounds ui.Rect) {
+	v := fitPage(bounds, geom.PageSize(a.pageName.Peek()), 14)
+	switch ev.Kind {
+	case ui.PointerPress:
+		if ev.Button != 0 || a.artwork.Peek().Empty() {
+			return
+		}
+		a.dragging = true
+		a.dragAt = v.pageAt(ev.Window.X, ev.Window.Y)
+	case ui.PointerMove:
+		if !a.dragging {
+			return
+		}
+		at := v.pageAt(ev.Window.X, ev.Window.Y)
+		d := at.Sub(a.dragAt)
+		a.dragAt = at
+		if d.X == 0 && d.Y == 0 {
+			return
+		}
+		a.showArt(a.artwork.Peek().Map(func(p geom.Vec) geom.Vec { return p.Add(d) }))
+	case ui.PointerRelease, ui.PointerCancel:
+		if !a.dragging {
+			return
+		}
+		a.dragging = false
+		a.message.Set("Drawing moved. Generate the G-code again to plot it.")
+	}
 }
 
 // paintDraw paints the page and the plot so far, on the Draw page.
