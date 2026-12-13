@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -129,6 +130,65 @@ func TestFilePickerErrorIsShown(t *testing.T) {
 	waitFor(t, tt, "the picker error", func() bool {
 		return strings.Contains(a.message.Peek(), "no permission")
 	})
+}
+
+func TestSizeSliderScalesDrawing(t *testing.T) {
+	a, _ := newTestApp(t)
+	tt := ui.NewTester(a.View, 1180, 820)
+	a.ImportSVG(writeSVG(t))
+	before, ok := a.artwork.Peek().Bounds()
+	if !ok {
+		t.Fatal("the imported drawing has no bounds")
+	}
+
+	if err := tt.Focus("Drawing size"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyRight)
+	after, _ := a.artwork.Peek().Bounds()
+	if after.W <= before.W || after.H <= before.H {
+		t.Errorf("bounds %v after one step up, want them bigger than %v", after, before)
+	}
+	if got := a.scalePct.Peek(); got <= 100 {
+		t.Errorf("size %v%%, want it above 100", got)
+	}
+	if !tt.HasText("110%") && !tt.HasText("109%") {
+		t.Errorf("the window does not show the new size: %q", tt.Texts())
+	}
+
+	// Down again returns to the size it started at.
+	tt.Key(0, ui.KeyLeft)
+	back, _ := a.artwork.Peek().Bounds()
+	if math.Abs(back.W-before.W) > 0.01 || math.Abs(back.H-before.H) > 0.01 {
+		t.Errorf("bounds %v after going back, want %v", back, before)
+	}
+}
+
+func TestDragMovesDrawing(t *testing.T) {
+	a, _ := newTestApp(t)
+	tt := ui.NewTester(a.View, 1180, 820)
+	a.ImportSVG(writeSVG(t))
+	before, ok := a.artwork.Peek().Bounds()
+	if !ok {
+		t.Fatal("the imported drawing has no bounds")
+	}
+	r, ok := tt.Find("Drawing canvas")
+	if !ok {
+		t.Fatal("no element labeled Drawing canvas")
+	}
+
+	from := r.Center()
+	tt.Drag(from, ui.Point{X: from.X + 60, Y: from.Y})
+	after, _ := a.artwork.Peek().Bounds()
+	if after.X <= before.X {
+		t.Errorf("bounds %v after dragging right, want them right of %v", after, before)
+	}
+	if math.Abs(after.Y-before.Y) > 0.5 {
+		t.Errorf("bounds %v after dragging right, want Y to stay at %v", after, before.Y)
+	}
+	if after.W != before.W {
+		t.Errorf("the drag changed the width: %v, want %v", after.W, before.W)
+	}
 }
 
 func TestPlotNeedsAConnection(t *testing.T) {

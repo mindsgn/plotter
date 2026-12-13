@@ -84,7 +84,8 @@ distribution guide.
    **Set zero**. Check the pen with **Pen up** and **Pen down**.
 4. **Draw** page: press **Open SVG…** to pick an SVG file, or type its path and
    press **Import**. The artwork is scaled to fit the page, centred, and its
-   strokes sorted.
+   strokes sorted. Use the **Size** slider to resize it, and drag it on the page
+   to move it.
 5. **Generate G-code**. The job panel shows the lines, the strokes and the
    estimated plot time.
 6. **Simulate** page: press **Sim play** to watch the job. Change the speed with
