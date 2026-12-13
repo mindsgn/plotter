@@ -82,8 +82,9 @@ distribution guide.
    **CONNECTED** when the plotter answers.
 3. **Machine** page: jog to the bottom-left corner of the paper, then press
    **Set zero**. Check the pen with **Pen up** and **Pen down**.
-4. **Draw** page: type the path of an SVG and press **Import**. The artwork is
-   scaled to fit the page, centred, and its strokes sorted.
+4. **Draw** page: press **Open SVG…** to pick an SVG file, or type its path and
+   press **Import**. The artwork is scaled to fit the page, centred, and its
+   strokes sorted.
 5. **Generate G-code**. The job panel shows the lines, the strokes and the
    estimated plot time.
 6. **Simulate** page: press **Sim play** to watch the job. Change the speed with

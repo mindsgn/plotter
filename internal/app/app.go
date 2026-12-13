@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/mindsgn/lyplotter/internal/gcode"
 	"github.com/mindsgn/lyplotter/internal/geom"
@@ -80,6 +81,10 @@ type App struct {
 	simPen     *ui.Signal[geom.Vec]
 	simDown    *ui.Signal[bool]
 
+	// pick asks for a file to open and returns its path, or "" when the
+	// user cancels. Tests replace it with a fake.
+	pick func() (string, error)
+
 	mu     sync.Mutex
 	ctx    *ui.Context
 	lines  []string
@@ -97,7 +102,7 @@ type App struct {
 // New returns the app, with its settings read from the store and its signals
 // made. The machine is the manager the window drives.
 func New(st *store.Store, m *machine.Manager) *App {
-	a := &App{store: st, mach: m, dir: JobsDir()}
+	a := &App{store: st, mach: m, dir: JobsDir(), pick: pickSVGFile}
 	a.signals()
 	if st != nil {
 		if s, err := st.Settings(); err == nil {
@@ -322,6 +327,36 @@ func (a *App) optimizeOptions() optimize.Options {
 		Simplify:          s.Simplify,
 		SimplifyTolerance: 0.05,
 	}
+}
+
+// OpenSVG asks for an SVG file with the system's file picker and imports it.
+// The picker blocks until it is dismissed, so it runs on its own goroutine and
+// its answer comes back to the window's thread.
+func (a *App) OpenSVG() {
+	go func() {
+		path, err := a.pick()
+		a.post(func() {
+			switch {
+			case err != nil:
+				a.message.Set("Could not open the file picker: " + err.Error())
+			case path != "":
+				a.ImportSVG(path)
+			}
+		})
+	}()
+}
+
+// pickSVGFile shows the system's open dialog filtered to SVG files and returns
+// the chosen path, or "" when the user cancels.
+func pickSVGFile() (string, error) {
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Title:   "Open an SVG drawing",
+		Filters: []mygo.FileFilter{{Name: "SVG drawings", Extensions: []string{"svg"}}},
+	})
+	if err != nil || len(paths) == 0 {
+		return "", err
+	}
+	return paths[0], nil
 }
 
 // ImportSVG reads an SVG file, fits it to the page and makes it the drawing of

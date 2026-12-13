@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -100,6 +101,34 @@ func TestImportAndGenerate(t *testing.T) {
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Errorf("signals read once, outside a binding, at %v", u)
 	}
+}
+
+func TestFilePickerImportsSVG(t *testing.T) {
+	a, _ := newTestApp(t)
+	tt := ui.NewTester(a.View, 1180, 820)
+	path := writeSVG(t)
+	a.pick = func() (string, error) { return path, nil }
+
+	if err := tt.Click("Open SVG…"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "the picked SVG to load", func() bool { return a.artName.Peek() == "square.svg" })
+	if !tt.HasText("square.svg") {
+		t.Errorf("the window does not name the picked drawing: %q", tt.Texts())
+	}
+}
+
+func TestFilePickerErrorIsShown(t *testing.T) {
+	a, _ := newTestApp(t)
+	tt := ui.NewTester(a.View, 1180, 820)
+	a.pick = func() (string, error) { return "", errors.New("no permission") }
+
+	if err := tt.Click("Open SVG…"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "the picker error", func() bool {
+		return strings.Contains(a.message.Peek(), "no permission")
+	})
 }
 
 func TestPlotNeedsAConnection(t *testing.T) {

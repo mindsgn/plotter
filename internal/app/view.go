@@ -124,8 +124,9 @@ func (a *App) drawSide() {
 		ui.Text("SVG file path, or SVG text").Style(labelStyle)
 		ui.TextInput(a.svgText).OnSubmit(a.importField).Placeholder("/path/to/drawing.svg").
 			Label("SVG file")
-		ui.Row().Style(s.Of(s.Gap(8))).Children(func() {
-			ui.PrimaryButton("Import").OnClick(a.importField)
+		ui.Row().Style(s.Of(s.Gap(8), s.Wrap(true))).Children(func() {
+			ui.PrimaryButton("Open SVG…").OnClick(a.OpenSVG)
+			ui.Button("Import").OnClick(a.importField)
 			ui.Button("Generate G-code").OnClick(a.Generate)
 		})
 		ui.Row().Style(s.Of(s.Gap(8), s.Wrap(true))).Children(func() {
